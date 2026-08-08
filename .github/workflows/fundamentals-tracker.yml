@@ -23,7 +23,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -45,25 +45,32 @@ jobs:
         run: |
           git config user.name "chukul-fundamentals-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add data/chukul_fundamentals.db
 
-          if git diff --staged --quiet; then
-            echo "No changes to commit."
-            exit 0
-          fi
+          # Keep a copy of this run's freshly-scraped DB outside the repo,
+          # since we may need to reset the working tree below.
+          cp data/chukul_fundamentals.db /tmp/latest_scraped.db
 
-          git commit -m "Update fundamentals data $(date -u +'%Y-%m-%d %H:%M UTC')"
+          for attempt in 1 2 3 4 5; do
+            git add data/chukul_fundamentals.db
 
-          # If main moved while this run was scraping (~5-8 min), sync before pushing
-          # instead of failing outright. This run's freshly-scraped DB is the most
-          # current data, so it wins if there's a conflict on the DB file itself.
-          for attempt in 1 2 3; do
-            git fetch origin main
-            if git merge -X ours origin/main --no-edit -m "Merge remote changes (bot DB takes precedence)"; then
-              break
+            if git diff --staged --quiet; then
+              echo "No changes to commit."
+              exit 0
             fi
-            echo "Merge attempt $attempt failed, retrying..."
-            sleep 5
+
+            git commit -m "Update fundamentals data $(date -u +'%Y-%m-%d %H:%M UTC')"
+
+            if git push; then
+              echo "Pushed successfully."
+              exit 0
+            fi
+
+            echo "Push rejected — remote moved during this run. Syncing and retrying (attempt $attempt)..."
+            git fetch origin main
+            git reset --hard origin/main
+            cp /tmp/latest_scraped.db data/chukul_fundamentals.db
+            sleep 3
           done
 
-          git push
+          echo "Failed to push after multiple attempts."
+          exit 1
