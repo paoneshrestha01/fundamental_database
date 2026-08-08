@@ -46,9 +46,24 @@ jobs:
           git config user.name "chukul-fundamentals-bot"
           git config user.email "actions@users.noreply.github.com"
           git add data/chukul_fundamentals.db
+
           if git diff --staged --quiet; then
             echo "No changes to commit."
-          else
-            git commit -m "Update fundamentals data $(date -u +'%Y-%m-%d %H:%M UTC')"
-            git push
+            exit 0
           fi
+
+          git commit -m "Update fundamentals data $(date -u +'%Y-%m-%d %H:%M UTC')"
+
+          # If main moved while this run was scraping (~5-8 min), sync before pushing
+          # instead of failing outright. This run's freshly-scraped DB is the most
+          # current data, so it wins if there's a conflict on the DB file itself.
+          for attempt in 1 2 3; do
+            git fetch origin main
+            if git merge -X ours origin/main --no-edit -m "Merge remote changes (bot DB takes precedence)"; then
+              break
+            fi
+            echo "Merge attempt $attempt failed, retrying..."
+            sleep 5
+          done
+
+          git push
