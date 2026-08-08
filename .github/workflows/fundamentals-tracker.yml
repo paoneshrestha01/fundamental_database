@@ -1,0 +1,54 @@
+name: Chukul Fundamentals Tracker
+
+on:
+  schedule:
+    # Runs at 11:00 UTC = 16:45 NPT (Nepal is UTC+5:45) — after NEPSE market close.
+    # Cron is UTC-only; edit the minute/hour here if you want a different local time.
+    - cron: "0 11 * * *"
+  workflow_dispatch: {}   # lets you trigger a manual run from the Actions tab
+
+permissions:
+  contents: write   # needed so the workflow can commit the updated DB back to the repo
+
+concurrency:
+  group: fundamentals-tracker
+  cancel-in-progress: false   # never cancel a run mid-scrape/commit
+
+jobs:
+  scrape-and-alert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run scraper + alert bot
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DB_PATH: data/chukul_fundamentals.db
+          # Optional: uncomment to only alert on moves of this magnitude or larger
+          # MIN_ABS_PCT_CHANGE_TO_ALERT: "5.0"
+        run: python scrape_and_alert.py
+
+      - name: Commit updated DB back to repo
+        run: |
+          git config user.name "chukul-fundamentals-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/chukul_fundamentals.db
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Update fundamentals data $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git push
+          fi
