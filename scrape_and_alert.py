@@ -34,7 +34,7 @@ warnings.simplefilter("ignore")
 # ════════════════════════════════════════════════════════════
 
 DB_PATH = Path(os.environ.get("DB_PATH", "data/chukul_fundamentals.db"))
-DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
+DISCORD_WEBHOOK_URL = os.environ.get("https://discord.com/api/webhooks/1508014459279511786/NPpU0TalydsYNU-FwHcNqU8KUuuO0j32WiEtzo6CGDfyhNpf1hssopjxEzLSeAjzyQT6", "")
 
 CHUKUL_BASE = os.environ.get("CHUKUL_BASE", "https://chukul.com/api")
 REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "0.4"))
