@@ -51,7 +51,7 @@ jobs:
           cp data/chukul_fundamentals.db /tmp/latest_scraped.db
 
           for attempt in 1 2 3 4 5; do
-            git add data/chukul_fundamentals.db
+            git add data/
 
             if git diff --staged --quiet; then
               echo "No changes to commit."

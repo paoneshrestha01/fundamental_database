@@ -19,6 +19,7 @@ not hardcoded — see SETUP.md.
 import os
 import time
 import json
+import csv
 import sqlite3
 import warnings
 from pathlib import Path
@@ -34,7 +35,10 @@ warnings.simplefilter("ignore")
 # ════════════════════════════════════════════════════════════
 
 DB_PATH = Path(os.environ.get("DB_PATH", "data/chukul_fundamentals.db"))
-DISCORD_WEBHOOK_URL = os.environ.get("https://discord.com/api/webhooks/1508014459279511786/NPpU0TalydsYNU-FwHcNqU8KUuuO0j32WiEtzo6CGDfyhNpf1hssopjxEzLSeAjzyQT6", "")
+DISCORD_WEBHOOK_URL = os.environ.get(
+    "hDISCORD_WEBHOOK_URL",
+    "https://discord.com/api/webhooks/1535945962881679371/rc27QcSz9ZxULpIQMj_j-De1bMcWp3_FWsLyESF9nC64CXxcW4oqnmDOioOpPZN6OF2S",
+)
 
 CHUKUL_BASE = os.environ.get("CHUKUL_BASE", "https://chukul.com/api")
 REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "0.4"))
@@ -49,19 +53,43 @@ MIN_ABS_PCT_CHANGE_TO_ALERT = float(_threshold) if _threshold else None
 
 DISCORD_EMBEDS_PER_MESSAGE = 10  # Discord hard limit per message
 
-FIELDS_TO_TRACK = ["eps", "eps_a", "net_profit", "roe"]
+# Fields we compare QoQ for alerts
+FIELDS_TO_TRACK = ("eps", "eps_a", "net_profit", "roe")
 
-FLOAT_FIELDS = [
-    "eps", "eps_a", "net_worth", "net_profit", "roe", "roa",
-    "pe_ratio", "peg_value", "close", "discount_rate", "dps",
-    "paidup_capital", "total_assets", "total_liabilities", "total_equity",
-    "reserve", "retained_earning", "distributable_profit",
-    "deposit", "loan", "loan_and_advance_bfi",
-    "npl", "capital_fund_to_rwa", "cd_ratio",
-    "cost_of_fund", "base_rate", "interest_spread",
-    "net_interest_income", "net_fee_commission_income", "operating_profit",
-    "prev_quarter_profit", "growth_rate",
-]
+FLOAT_FIELDS = (
+    "eps",
+    "eps_a",
+    "net_worth",
+    "net_profit",
+    "roe",
+    "roa",
+    "pe_ratio",
+    "peg_value",
+    "close",
+    "discount_rate",
+    "dps",
+    "paidup_capital",
+    "total_assets",
+    "total_liabilities",
+    "total_equity",
+    "reserve",
+    "retained_earning",
+    "distributable_profit",
+    "deposit",
+    "loan",
+    "loan_and_advance_bfi",
+    "npl",
+    "capital_fund_to_rwa",
+    "cd_ratio",
+    "cost_of_fund",
+    "base_rate",
+    "interest_spread",
+    "net_interest_income",
+    "net_fee_commission_income",
+    "operating_profit",
+    "prev_quarter_profit",
+    "growth_rate",
+)
 
 HEADERS = {
     "accept": "application/json, text/plain, */*",
@@ -69,8 +97,7 @@ HEADERS = {
     "referer": "https://chukul.com/",
     "user-agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/148.0.0.0 Safari/537.36"
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
     ),
 }
 
@@ -79,13 +106,14 @@ session.headers.update(HEADERS)
 
 
 # ════════════════════════════════════════════════════════════
-#  DB schema (same shape as the reference scraper notebook)
+#  Database Setup
 # ════════════════════════════════════════════════════════════
 
 def init_db(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30)
-    conn.executescript("""
+    conn.executescript(
+        """
         PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
 
@@ -150,26 +178,27 @@ def init_db(path: Path) -> sqlite3.Connection:
             error      TEXT,
             scraped_at TEXT NOT NULL
         );
-    """)
+    """
+    )
     conn.commit()
     return conn
 
 
 # ════════════════════════════════════════════════════════════
-#  Snapshot / diff helpers
+#  Helpers & Diffing
 # ════════════════════════════════════════════════════════════
 
-def fiscal_sort_key(fiscal_year: str, quarter: str):
+def fiscal_sort_key(fiscal_year: str, quarter: str) -> tuple:
     """('082/083', 'q3') -> (82, 3) so latest-quarter comparisons sort correctly."""
     try:
         fy = int(fiscal_year.split("/")[0])
     except (ValueError, AttributeError):
-        fy = -1
+        fy = 0
     try:
-        q = int(str(quarter).lower().replace("q", "") or -1)
-    except ValueError:
-        q = -1
-    return (fy, q)
+        q = int(str(quarter).lower().replace("q", "").strip())
+    except (ValueError, AttributeError):
+        q = 0
+    return fy, q
 
 
 def get_latest_per_symbol(conn: sqlite3.Connection) -> dict:
@@ -177,67 +206,81 @@ def get_latest_per_symbol(conn: sqlite3.Connection) -> dict:
     rows = conn.execute(
         "SELECT symbol, fiscal_year, quarter, eps, eps_a, net_profit, roe FROM fundamentals"
     ).fetchall()
+
     latest = {}
     for symbol, fy, q, eps, eps_a, net_profit, roe in rows:
         key = fiscal_sort_key(fy, q)
         if symbol not in latest or key > latest[symbol]["_key"]:
             latest[symbol] = {
-                "fiscal_year": fy, "quarter": q,
-                "eps": eps, "eps_a": eps_a, "net_profit": net_profit, "roe": roe,
+                "fiscal_year": fy,
+                "quarter": q,
+                "eps": eps,
+                "eps_a": eps_a,
+                "net_profit": net_profit,
+                "roe": roe,
                 "_key": key,
             }
     return latest
 
 
-def pct_change(new, old):
+def pct_change(new: float | None, old: float | None) -> float | None:
     if new is None or old is None or old == 0:
         return None
-    return round((new - old) / abs(old) * 100, 2)
+    return round(((new - old) / abs(old)) * 100, 2)
 
 
 # ════════════════════════════════════════════════════════════
-#  Chukul API scraper
+#  Chukul API Operations
 # ════════════════════════════════════════════════════════════
 
-def api_get(path: str, params: dict = None, retries: int = 3):
-    url = f'{CHUKUL_BASE}/{path.lstrip("/")}'
+def api_get(path: str, params: dict = None, retries: int = 3) -> dict | list | None:
+    url = f"{CHUKUL_BASE}/{path.lstrip('/')}"
     for attempt in range(1, retries + 1):
         try:
             r = session.get(url, params=params, timeout=15)
+            if r.status_code == 404:
+                return None
             r.raise_for_status()
             return r.json()
         except requests.HTTPError as e:
-            if e.response.status_code == 404:
+            if e.response is not None and e.response.status_code == 404:
                 return None
             if attempt == retries:
                 raise
-            time.sleep(2 ** attempt)
+            time.sleep(2 * attempt)
         except requests.RequestException:
             if attempt == retries:
                 raise
-            time.sleep(2 ** attempt)
+            time.sleep(2 * attempt)
+    return None
 
 
-def get_all_stocks():
+def get_all_stocks() -> list:
     return api_get("stock/") or []
 
 
-def fetch_reports(stock_id: int):
+def fetch_reports(stock_id: int) -> list:
     data = api_get(f"stock/{stock_id}/report/")
     return data if isinstance(data, list) else []
 
 
 def row_from_quarter(symbol: str, stock_id: int, q: dict, ts: str) -> dict:
     row = {
-        "symbol": symbol, "stock_id": stock_id,
-        "fiscal_year": q.get("fiscal_year", ""), "quarter": q.get("quarter", ""),
-        "file_name": q.get("file_name"), "scraped_at": ts,
+        "symbol": symbol,
+        "stock_id": stock_id,
+        "fiscal_year": str(q.get("fiscal_year", "") or ""),
+        "quarter": str(q.get("quarter", "") or ""),
+        "file_name": q.get("file_name"),
+        "scraped_at": ts,
     }
     for field in FLOAT_FIELDS:
         v = q.get(field)
-        try:
-            row[field] = float(v) if v is not None else None
-        except (TypeError, ValueError):
+        if v is not None:
+            try:
+                row[field] = float(v)
+            except (TypeError, ValueError):
+                row[field] = None
+        else:
             row[field] = None
     return row
 
@@ -271,55 +314,60 @@ INSERT_SQL = """
 """
 
 
-def scrape_symbol(symbol: str, stock_id: int, conn: sqlite3.Connection, ts: str) -> int:
+def scrape_symbol(symbol: str, stock_id: int, conn: sqlite3.Connection, ts: str) -> tuple[int, str, str]:
     reports = fetch_reports(stock_id)
     if not reports:
-        return 0
-    rows = [row_from_quarter(symbol, stock_id, q, ts) for q in reports]
+        return 0, "no_data", None
+    rows = [row_from_quarter(symbol, stock_id, q, ts) for q in reports if q.get("fiscal_year") and q.get("quarter")]
+    if not rows:
+        return 0, "no_data", None
     conn.executemany(INSERT_SQL, rows)
-    return len(rows)
+    return len(rows), "ok", None
 
 
 # ════════════════════════════════════════════════════════════
-#  Discord alert
+#  Discord Alerts & Formatting
 # ════════════════════════════════════════════════════════════
 
-def fmt(v, suffix=""):
-    return f"{v:,.2f}{suffix}" if isinstance(v, (int, float)) else "—"
+def fmt(v, suffix="") -> str:
+    if isinstance(v, (int, float)):
+        return f"{v:,.2f}{suffix}"
+    return "—"
 
 
-def fmt_pct(v):
-    if v is None:
+def fmt_pct(v) -> str:
+    if not isinstance(v, (int, float)):
         return "—"
-    arrow = "🔺" if v > 0 else ("🔻" if v < 0 else "▪️")
+    arrow = "🔺" if v > 0 else ("🔻" if v < 0 else "➡️")
     return f"{arrow} {v:+.2f}%"
 
 
 def build_embed(r: dict) -> dict:
-    s, prev, new, ch = r["symbol"], r["prev"], r["new"], r["changes"]
-    color = 0x00C853 if (ch.get("eps") or 0) >= 0 else 0xFF1744
+    s = r["symbol"]
+    prev, new, ch = r["prev"], r["new"], r["changes"]
 
+    color = 0x2ECC71 if (ch.get("eps") or 0) >= 0 else 0xE74C3C
     description = (
-        f"**New report:** `{r['prev_fiscal_year']}/{r['prev_quarter']}` → "
-        f"`{r['new_fiscal_year']}/{r['new_quarter']}`\n\n"
-        f"**EPS (reported):** {fmt(new['eps'])}  ({fmt_pct(ch['eps'])})\n"
-        f"**EPS (annualized):** {fmt(new['eps_a'])}  ({fmt_pct(ch['eps_a'])})\n"
-        f"**Net Profit:** {fmt(new['net_profit'])}  ({fmt_pct(ch['net_profit'])})\n"
-        f"**ROE:** {fmt(new['roe'], '%')}  ({fmt_pct(ch['roe'])})\n"
+        f"**Quarter Updated:** `{r['prev_fiscal_year']}/{r['prev_quarter']}` → `{r['new_fiscal_year']}/{r['new_quarter']}`\n\n"
+        f"• **EPS:** {fmt(prev.get('eps'))} → **{fmt(new.get('eps'))}** ({fmt_pct(ch.get('eps'))})\n"
+        f"• **EPS (Ann.):** {fmt(prev.get('eps_a'))} → **{fmt(new.get('eps_a'))}** ({fmt_pct(ch.get('eps_a'))})\n"
+        f"• **Net Profit:** {fmt(prev.get('net_profit'))} → **{fmt(new.get('net_profit'))}** ({fmt_pct(ch.get('net_profit'))})\n"
+        f"• **ROE:** {fmt(prev.get('roe'), '%')} → **{fmt(new.get('roe'), '%')}** ({fmt_pct(ch.get('roe'))})"
     )
+
     return {
-        "title": f"📊 {s} — new fundamentals released",
-        "description": description,
+        "title": f"🚨 {s} — New Quarterly Fundamentals Report",
         "color": color,
-        "footer": {"text": f"Chukul Fundamentals Tracker · {date.today().isoformat()}"},
+        "description": description,
+        "footer": {"text": f"Chukul Fundamental Tracker • {date.today().isoformat()}"},
     }
 
 
 def send_discord(embeds: list, webhook_url: str) -> bool:
     if not webhook_url:
-        print("[Discord] DISCORD_WEBHOOK_URL not set — printing payload instead:")
-        print(json.dumps({"embeds": embeds}, indent=2))
+        print("[Discord] DISCORD_WEBHOOK_URL not set — skipping alerts.")
         return True
+
     try:
         r = requests.post(webhook_url, json={"embeds": embeds}, timeout=10)
         if r.status_code in (200, 204):
@@ -328,6 +376,86 @@ def send_discord(embeds: list, webhook_url: str) -> bool:
         return False
     except requests.RequestException as e:
         print(f"[Discord] Request failed: {e}")
+        return False
+
+
+def generate_reports_csv(new_reports: list, csv_path: Path) -> Path:
+    """Generates a CSV report summarizing all newly detected quarterly reports and changes."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    headers = [
+        "Symbol",
+        "Prev Fiscal Year",
+        "Prev Quarter",
+        "New Fiscal Year",
+        "New Quarter",
+        "Prev EPS",
+        "New EPS",
+        "EPS Change (%)",
+        "Prev EPS (Annualized)",
+        "New EPS (Annualized)",
+        "EPS Annualized Change (%)",
+        "Prev Net Profit",
+        "New Net Profit",
+        "Net Profit Change (%)",
+        "Prev ROE (%)",
+        "New ROE (%)",
+        "ROE Change (%)",
+    ]
+    with open(csv_path, mode="w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(headers)
+        for r in new_reports:
+            prev = r["prev"]
+            new = r["new"]
+            ch = r["changes"]
+            writer.writerow([
+                r["symbol"],
+                r["prev_fiscal_year"],
+                r["prev_quarter"],
+                r["new_fiscal_year"],
+                r["new_quarter"],
+                prev.get("eps") if prev.get("eps") is not None else "",
+                new.get("eps") if new.get("eps") is not None else "",
+                ch.get("eps") if ch.get("eps") is not None else "",
+                prev.get("eps_a") if prev.get("eps_a") is not None else "",
+                new.get("eps_a") if new.get("eps_a") is not None else "",
+                ch.get("eps_a") if ch.get("eps_a") is not None else "",
+                prev.get("net_profit") if prev.get("net_profit") is not None else "",
+                new.get("net_profit") if new.get("net_profit") is not None else "",
+                ch.get("net_profit") if ch.get("net_profit") is not None else "",
+                prev.get("roe") if prev.get("roe") is not None else "",
+                new.get("roe") if new.get("roe") is not None else "",
+                ch.get("roe") if ch.get("roe") is not None else "",
+            ])
+    return csv_path
+
+
+def send_discord_csv(csv_path: Path, webhook_url: str) -> bool:
+    """Uploads the generated CSV file directly as an attachment to the Discord webhook."""
+    if not webhook_url:
+        print("[Discord CSV] DISCORD_WEBHOOK_URL not set — skipping CSV upload.")
+        return True
+    payload = {
+        "content": f"📊 **New Fundamentals Report Spreadsheet attached:** `{csv_path.name}` ({date.today().isoformat()})"
+    }
+    try:
+        with open(csv_path, "rb") as f:
+            files = {
+                "file": (csv_path.name, f, "text/csv")
+            }
+            r = requests.post(
+                webhook_url,
+                data={"payload_json": json.dumps(payload)},
+                files=files,
+                timeout=15,
+            )
+        if r.status_code in (200, 204):
+            print(f"Discord CSV: successfully attached and sent {csv_path.name}")
+            return True
+        print(f"[Discord CSV] Error {r.status_code}: {r.text}")
+        return False
+    except requests.RequestException as e:
+        print(f"[Discord CSV] Upload failed: {e}")
         return False
 
 
@@ -377,10 +505,8 @@ def main():
     for i, s in enumerate(tradeable, 1):
         symbol, stock_id = s["symbol"], s["id"]
         try:
-            n_rows = scrape_symbol(symbol, stock_id, conn, ts)
-            status = "ok" if n_rows > 0 else "no_data"
-            err = None
-            stats["ok" if n_rows > 0 else "no_data"] += 1
+            n_rows, status, err = scrape_symbol(symbol, stock_id, conn, ts)
+            stats[status] += 1
             stats["total_rows"] += n_rows
         except Exception as e:
             n_rows, status, err = 0, "error", str(e)
@@ -442,6 +568,11 @@ def main():
             ok = send_discord(chunk, DISCORD_WEBHOOK_URL)
             sent += len(chunk) if ok else 0
         print(f"Discord: {sent}/{len(all_embeds)} symbol alert(s) sent")
+
+        csv_path = Path(os.environ.get("CSV_OUTPUT_PATH", "data/new_quarterly_reports.csv"))
+        generate_reports_csv(new_reports, csv_path)
+        print(f"CSV report generated: {csv_path.resolve()}")
+        send_discord_csv(csv_path, DISCORD_WEBHOOK_URL)
     else:
         print("No alerts to send this run.")
 
