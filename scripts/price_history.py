@@ -30,18 +30,18 @@ def clone_or_update_price_repo(repo_dir: Path, sparse_paths=("data/stock/adjuste
     repo_dir = Path(repo_dir)
     print(f"[price_history] Target dir: {repo_dir}")
     env = os.environ.copy()
-    # Sparse/partial checkouts may hide nested .gitattributes on recent Git.
-    # Fetch LFS explicitly, without a smudge download during clone/checkout.
-    env.update(GIT_ATTR_SOURCE="HEAD", GIT_LFS_SKIP_SMUDGE="1",
-               GIT_LFS_SKIP_DOWNLOAD_ERRORS="0")
+    # HEAD does not exist during clone: never inherit an attribute-source override.
+    # Use a full checkout, then download the required LFS paths explicitly.
+    env.pop('GIT_ATTR_SOURCE', None)
+    env.update(GIT_LFS_SKIP_SMUDGE="1", GIT_LFS_SKIP_DOWNLOAD_ERRORS="0")
 
     def git(*args):
         return subprocess.run(["git", "-C", str(repo_dir), *args], check=True, env=env)
 
     if not repo_dir.exists():
-        print(f"[price_history] Cloning (sparse: {', '.join(sparse_paths)}) …")
+        print('[price_history] Cloning repository (normal full checkout) ...')
         subprocess.run(
-            ["git", "clone", "--filter=blob:none", "--sparse", PRICE_REPO_URL, str(repo_dir)],
+            ["git", "clone", PRICE_REPO_URL, str(repo_dir)],
             check=True, env=env,
         )
     else:
@@ -50,7 +50,8 @@ def clone_or_update_price_repo(repo_dir: Path, sparse_paths=("data/stock/adjuste
             raise PriceDataUnavailable(f'{repo_dir} exists but is not a standalone Git checkout')
         git("fetch", "--depth", "1", "origin", "HEAD")
         git("reset", "--hard", "FETCH_HEAD")
-    git("sparse-checkout", "set", *sparse_paths)
+    # Also repair working directories left by the previous sparse downloader.
+    git("sparse-checkout", "disable")
 
     files = sorted(p for directory in sparse_paths for p in (repo_dir / directory).glob('*.csv'))
     if not files:
@@ -59,8 +60,7 @@ def clone_or_update_price_repo(repo_dir: Path, sparse_paths=("data/stock/adjuste
 
     def hydrate():
         try:
-            git('lfs', 'fetch', f'--include={includes}', '--exclude=', 'origin', 'HEAD')
-            git('lfs', 'checkout')
+            git('lfs', 'pull', f'--include={includes}', '--exclude=', 'origin')
         except subprocess.CalledProcessError as exc:
             raise PriceDataUnavailable(
                 'Git LFS download/checkout failed. Check the preceding LFS output for '
