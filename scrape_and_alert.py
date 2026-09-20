@@ -36,14 +36,7 @@ warnings.simplefilter("ignore")
 # ════════════════════════════════════════════════════════════
 
 DB_PATH = Path(os.environ.get("DB_PATH", "data/chukul_fundamentals.db"))
-<<<<<<< HEAD
-DISCORD_WEBHOOK_URL = os.environ.get(
-    "DISCORD_WEBHOOK_URL",
-    "https://discord.com/api/webhooks/1535945962881679371/rc27QcSz9ZxULpIQMj_j-De1bMcWp3_FWsLyESF9nC64CXxcW4oqnmDOioOpPZN6OF2S",
-)
-=======
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
->>>>>>> 965a408 (Add all-stock PEAD screener and announcement dates)
 
 CHUKUL_BASE = os.environ.get("CHUKUL_BASE", "https://chukul.com/api")
 REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "0.4"))
