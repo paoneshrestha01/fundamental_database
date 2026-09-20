@@ -36,7 +36,7 @@ warnings.simplefilter("ignore")
 
 DB_PATH = Path(os.environ.get("DB_PATH", "data/chukul_fundamentals.db"))
 DISCORD_WEBHOOK_URL = os.environ.get(
-    "hDISCORD_WEBHOOK_URL",
+    "DISCORD_WEBHOOK_URL",
     "https://discord.com/api/webhooks/1535945962881679371/rc27QcSz9ZxULpIQMj_j-De1bMcWp3_FWsLyESF9nC64CXxcW4oqnmDOioOpPZN6OF2S",
 )
 
