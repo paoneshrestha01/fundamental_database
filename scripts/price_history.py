@@ -29,32 +29,78 @@ class PriceDataUnavailable(Exception):
 def clone_or_update_price_repo(repo_dir: Path, sparse_paths=("data/stock/adjusted", "data/index/adjusted")):
     repo_dir = Path(repo_dir)
     print(f"[price_history] Target dir: {repo_dir}")
+    env = os.environ.copy()
+    # Sparse/partial checkouts may hide nested .gitattributes on recent Git.
+    # Fetch LFS explicitly, without a smudge download during clone/checkout.
+    env.update(GIT_ATTR_SOURCE="HEAD", GIT_LFS_SKIP_SMUDGE="1",
+               GIT_LFS_SKIP_DOWNLOAD_ERRORS="0")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo_dir), *args], check=True, env=env)
 
     if not repo_dir.exists():
         print(f"[price_history] Cloning (sparse: {', '.join(sparse_paths)}) …")
         subprocess.run(
             ["git", "clone", "--filter=blob:none", "--sparse", PRICE_REPO_URL, str(repo_dir)],
-            check=True,
+            check=True, env=env,
         )
-        subprocess.run(["git", "-C", str(repo_dir), "sparse-checkout", "set", *sparse_paths], check=True)
     else:
         print("[price_history] Repo already present — pulling latest …")
-        subprocess.run(["git", "-C", str(repo_dir), "fetch", "--depth", "1", "origin"], check=True)
-        subprocess.run(["git", "-C", str(repo_dir), "reset", "--hard", "origin/HEAD"], check=True)
+        if not (repo_dir / '.git').is_dir():
+            raise PriceDataUnavailable(f'{repo_dir} exists but is not a standalone Git checkout')
+        git("fetch", "--depth", "1", "origin", "HEAD")
+        git("reset", "--hard", "FETCH_HEAD")
+    git("sparse-checkout", "set", *sparse_paths)
 
-    print("[price_history] Running git lfs pull …")
-    result = subprocess.run(
-        ["git", "-C", str(repo_dir), "lfs", "pull"],
-        capture_output=True, text=True,
-    )
-    if result.returncode != 0:
-        print("[price_history] ⚠️  git lfs pull reported an error:")
-        print(result.stdout)
-        print(result.stderr)
-    else:
-        print("[price_history] ✅ git lfs pull completed")
+    files = sorted(p for directory in sparse_paths for p in (repo_dir / directory).glob('*.csv'))
+    if not files:
+        raise PriceDataUnavailable('No adjusted price CSVs found in the price repository')
+    includes = ','.join(f'{directory}/*.csv' for directory in sparse_paths)
+
+    def hydrate():
+        try:
+            git('lfs', 'fetch', f'--include={includes}', '--exclude=', 'origin', 'HEAD')
+            git('lfs', 'checkout')
+        except subprocess.CalledProcessError as exc:
+            raise PriceDataUnavailable(
+                'Git LFS download/checkout failed. Check the preceding LFS output for '
+                'missing objects, authentication, or repository bandwidth/quota errors.'
+            ) from exc
+
+    print('[price_history] Fetching current-revision LFS objects for adjusted stocks and indices ...')
+    hydrate()
+    remaining = [p for p in files if is_lfs_pointer(p)]
+    if remaining:
+        # Some upstream snapshots contain pointer blobs without matching attributes.
+        # Restore attributes locally ONLY for verified pointers; do not alter upstream files.
+        info = repo_dir / '.git' / 'info'
+        info.mkdir(parents=True, exist_ok=True)
+        attributes = info / 'attributes'
+        existing = attributes.read_text(encoding='utf-8') if attributes.exists() else ''
+        rules = [f'{p.relative_to(repo_dir).as_posix()} filter=lfs diff=lfs merge=lfs -text' for p in remaining]
+        additions = [rule for rule in rules if rule not in existing.splitlines()]
+        if additions:
+            with attributes.open('a', encoding='utf-8') as stream:
+                stream.write('\n' + '\n'.join(additions) + '\n')
+        print(f'[price_history] Retrying {len(remaining)} pointers with explicit local LFS attributes ...')
+        hydrate()
+    remaining = [p for p in files if is_lfs_pointer(p)]
+    if remaining:
+        names = ', '.join(p.name for p in remaining[:5])
+        raise PriceDataUnavailable(
+            f'{len(remaining)} LFS pointer files remain after explicit fetch/checkout: {names}. '
+            'Actual price data was not downloaded; refusing to calculate EAR/RR from pointers.'
+        )
+    if not list((repo_dir / sparse_paths[0]).glob('*.csv')) or find_symbol_file(repo_dir / sparse_paths[1], 'NEPSE') is None:
+        raise PriceDataUnavailable('Adjusted stock CSVs or NEPSE adjusted index CSV are missing')
+    print(f'[price_history] Verified {len(files)} adjusted CSV files: no LFS pointers remain.')
 
     return repo_dir
+
+
+def is_lfs_pointer(path: Path) -> bool:
+    with path.open('rb') as stream:
+        return LFS_POINTER_SIGNATURE.encode('ascii') in stream.read(500)
 
 
 def verify_real_data(sample_csv: Path):
