@@ -1,0 +1,82 @@
+name: Export Stock Screener
+
+on:
+  workflow_dispatch: {}
+  workflow_run:
+    workflows: ["Chukul Fundamentals Tracker"]
+    types: [completed]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: export-stock-screener
+  cancel-in-progress: false
+
+jobs:
+  export-screener:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Git LFS
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git-lfs
+          git lfs install
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run stock screener export
+        env:
+          DISCORD_FUNDAMENTALS_WEBHOOK_URL: ${{ secrets.DISCORD_FUNDAMENTALS_WEBHOOK_URL }}
+        run: |
+          python scripts/export_stock_screener.py \
+            --db data/chukul_fundamentals.db \
+            --price-repo-dir /tmp/nepse-price-repo \
+            --out data/stock_screener.csv \
+            --discord-webhook "$DISCORD_FUNDAMENTALS_WEBHOOK_URL"
+
+      - name: Commit output back to repo
+        run: |
+          git config user.name "chukul-fundamentals-bot"
+          git config user.email "actions@users.noreply.github.com"
+
+          cp data/stock_screener.csv /tmp/stock_screener.csv
+
+          for attempt in 1 2 3 4 5; do
+            git add data/stock_screener.csv
+
+            if git diff --staged --quiet; then
+              echo "No changes to commit."
+              exit 0
+            fi
+
+            git commit -m "Update stock screener $(date -u +'%Y-%m-%d %H:%M UTC')"
+
+            if git push; then
+              echo "Pushed successfully."
+              exit 0
+            fi
+
+            echo "Push rejected — remote moved during this run. Syncing and retrying (attempt $attempt)..."
+            git fetch origin main
+            git reset --hard origin/main
+            cp /tmp/stock_screener.csv data/stock_screener.csv
+            sleep 3
+          done
+
+          echo "Failed to push after multiple attempts."
+          exit 1
