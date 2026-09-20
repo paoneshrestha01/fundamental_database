@@ -87,7 +87,7 @@ def find_symbol_file(data_dir: Path, symbol: str):
         return None
     all_files = os.listdir(data_dir)
     pattern = re.compile(rf"^{re.escape(symbol)}_(\d{{4}}_\d{{2}}_\d{{2}})_adjusted\.csv$", re.IGNORECASE)
-    for fname in sorted(all_files):
+    for fname in sorted(all_files, reverse=True):
         if pattern.match(fname):
             return Path(data_dir) / fname
     fallback = f"{symbol.upper()}_adjusted.csv"
@@ -97,11 +97,31 @@ def find_symbol_file(data_dir: Path, symbol: str):
 
 
 def load_ohlcv(csv_path: Path) -> pd.DataFrame:
+    with open(csv_path, encoding='utf-8', errors='replace') as stream:
+        if LFS_POINTER_SIGNATURE in stream.read(500):
+            raise PriceDataUnavailable(f'{csv_path.name}: Git LFS content not downloaded')
     df = pd.read_csv(csv_path)
-    date_col = "time" if "time" in df.columns else "Date"
+    if not ({'time', 'Date', 'date'} & set(df.columns)) or not ({'close', 'Close'} & set(df.columns)):
+        raise PriceDataUnavailable(f'{csv_path.name}: missing date/close columns')
+    date_col = next(c for c in ('time', 'Date', 'date') if c in df.columns)
     df.rename(columns={date_col: "date", "Close": "close", "Open": "open",
                         "High": "high", "Low": "low", "Volume": "volume"}, inplace=True)
-    df["date"] = pd.to_datetime(df["date"])
+    raw_dates = df['date']
+    numeric_dates = pd.to_numeric(raw_dates, errors='coerce')
+    if numeric_dates.notna().all() and len(numeric_dates):
+        magnitude = numeric_dates.abs().median()
+        if magnitude < 100_000_000:
+            df['date'] = pd.to_datetime(raw_dates.astype(str), format='%Y%m%d', errors='raise')
+        else:
+            df['date'] = pd.to_datetime(numeric_dates, unit='ms' if magnitude > 100_000_000_000 else 's', utc=True).dt.tz_convert('Asia/Kathmandu').dt.tz_localize(None)
+    else:
+        df['date'] = pd.to_datetime(raw_dates, errors='raise')
+        if df['date'].dt.tz is not None:
+            df['date'] = df['date'].dt.tz_convert('Asia/Kathmandu').dt.tz_localize(None)
+    df['date'] = df['date'].dt.normalize()
+    df['close'] = pd.to_numeric(df['close'], errors='coerce')
+    if df['date'].isna().any() or df['close'].isna().any() or (df['close'] <= 0).any():
+        raise PriceDataUnavailable(f'{csv_path.name}: invalid date or close')
     df = df.sort_values("date").drop_duplicates(subset="date").set_index("date")
     keep = [c for c in ["open", "high", "low", "close", "volume"] if c in df.columns]
     return df[keep]

@@ -26,6 +26,7 @@ from pathlib import Path
 from datetime import datetime, timezone, date
 
 import requests
+from scripts.announcements import announcement_map, fiscal_year_start
 
 warnings.simplefilter("ignore")
 
@@ -35,10 +36,14 @@ warnings.simplefilter("ignore")
 # ════════════════════════════════════════════════════════════
 
 DB_PATH = Path(os.environ.get("DB_PATH", "data/chukul_fundamentals.db"))
+<<<<<<< HEAD
 DISCORD_WEBHOOK_URL = os.environ.get(
     "DISCORD_WEBHOOK_URL",
     "https://discord.com/api/webhooks/1535945962881679371/rc27QcSz9ZxULpIQMj_j-De1bMcWp3_FWsLyESF9nC64CXxcW4oqnmDOioOpPZN6OF2S",
 )
+=======
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL", "")
+>>>>>>> 965a408 (Add all-stock PEAD screener and announcement dates)
 
 CHUKUL_BASE = os.environ.get("CHUKUL_BASE", "https://chukul.com/api")
 REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "0.4"))
@@ -180,6 +185,10 @@ def init_db(path: Path) -> sqlite3.Connection:
         );
     """
     )
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(fundamentals)")}
+    if "announcementDate" not in columns:
+        conn.execute("ALTER TABLE fundamentals ADD COLUMN announcementDate TEXT")
+    # Do not copy legacy actionDate: its provenance may be estimated/unknown.
     conn.commit()
     return conn
 
@@ -191,7 +200,7 @@ def init_db(path: Path) -> sqlite3.Connection:
 def fiscal_sort_key(fiscal_year: str, quarter: str) -> tuple:
     """('082/083', 'q3') -> (82, 3) so latest-quarter comparisons sort correctly."""
     try:
-        fy = int(fiscal_year.split("/")[0])
+        fy = fiscal_year_start(fiscal_year)
     except (ValueError, AttributeError):
         fy = 0
     try:
@@ -264,6 +273,31 @@ def fetch_reports(stock_id: int) -> list:
     return data if isinstance(data, list) else []
 
 
+def fetch_announcements(symbol: str) -> list:
+    records, page, seen = [], "report/", set()
+    params = {"symbol": symbol}
+    while page:
+        if page in seen:
+            raise ValueError("Repeated announcement pagination URL")
+        seen.add(page)
+        data = api_get(page, params=params)
+        if isinstance(data, list):
+            return records + data
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            raise ValueError("Unexpected announcement response")
+        records.extend(data["results"])
+        next_url = data.get("next")
+        if not next_url:
+            break
+        from urllib.parse import urljoin
+        next_url = urljoin(CHUKUL_BASE + "/" + page, next_url)
+        if not next_url.startswith(CHUKUL_BASE.rstrip("/") + "/"):
+            raise ValueError("Unexpected pagination host")
+        page = next_url[len(CHUKUL_BASE.rstrip("/")) + 1:]
+        params = None
+    return records
+
+
 def row_from_quarter(symbol: str, stock_id: int, q: dict, ts: str) -> dict:
     row = {
         "symbol": symbol,
@@ -271,6 +305,7 @@ def row_from_quarter(symbol: str, stock_id: int, q: dict, ts: str) -> dict:
         "fiscal_year": str(q.get("fiscal_year", "") or ""),
         "quarter": str(q.get("quarter", "") or ""),
         "file_name": q.get("file_name"),
+        "announcementDate": q.get("announcementDate"),
         "scraped_at": ts,
     }
     for field in FLOAT_FIELDS:
@@ -297,7 +332,7 @@ INSERT_SQL = """
         cost_of_fund, base_rate, interest_spread,
         net_interest_income, net_fee_commission_income, operating_profit,
         prev_quarter_profit, growth_rate,
-        file_name, scraped_at
+        file_name, scraped_at, announcementDate
     ) VALUES (
         :symbol, :stock_id, :fiscal_year, :quarter,
         :eps, :eps_a, :net_worth, :net_profit, :roe, :roa,
@@ -309,7 +344,7 @@ INSERT_SQL = """
         :cost_of_fund, :base_rate, :interest_spread,
         :net_interest_income, :net_fee_commission_income, :operating_profit,
         :prev_quarter_profit, :growth_rate,
-        :file_name, :scraped_at
+        :file_name, :scraped_at, :announcementDate
     )
 """
 
@@ -321,8 +356,19 @@ def scrape_symbol(symbol: str, stock_id: int, conn: sqlite3.Connection, ts: str)
     rows = [row_from_quarter(symbol, stock_id, q, ts) for q in reports if q.get("fiscal_year") and q.get("quarter")]
     if not rows:
         return 0, "no_data", None
+    dates_error = None
+    try:
+        dates = announcement_map(fetch_announcements(symbol), symbol)
+    except (requests.RequestException, ValueError) as exc:
+        dates = {}
+        dates_error = "announcement_fetch_failed:" + type(exc).__name__
+    existing = {(fy, q): d for fy, q, d in conn.execute(
+        "SELECT fiscal_year, quarter, announcementDate FROM fundamentals WHERE symbol=?", (symbol,))}
+    for row in rows:
+        key = fiscal_sort_key(row["fiscal_year"], row["quarter"])
+        row["announcementDate"] = dates.get(key) or existing.get((row["fiscal_year"], row["quarter"]))
     conn.executemany(INSERT_SQL, rows)
-    return len(rows), "ok", None
+    return len(rows), "ok", dates_error
 
 
 # ════════════════════════════════════════════════════════════
@@ -479,7 +525,10 @@ def main():
 
     # ── Step 2: refresh stock universe ─────────────────────
     all_stocks = get_all_stocks()
+    if not isinstance(all_stocks, list) or not all_stocks:
+        raise RuntimeError("Empty stock universe; refusing to replace existing universe")
     print(f"Total stocks from API: {len(all_stocks)}")
+    conn.execute("DELETE FROM stocks")
 
     conn.executemany(
         "INSERT OR REPLACE INTO stocks (id, symbol, name, sector, is_merged, is_delisted) "
@@ -494,7 +543,7 @@ def main():
 
     tradeable = [
         s for s in all_stocks
-        if s.get("sector") not in EXCLUDE_SECTORS and not s.get("is_delisted", False)
+        if s.get("sector") not in EXCLUDE_SECTORS and not s.get("is_delisted", False) and not s.get("is_merged", False)
     ]
     print(f"Tradeable stocks to scrape: {len(tradeable)}")
 
@@ -524,6 +573,9 @@ def main():
 
     conn.commit()
     print("SCRAPE COMPLETE:", stats)
+    if not tradeable or stats['ok'] == 0:
+        conn.close()
+        raise RuntimeError('No fundamentals were refreshed; see scrape_log for failures')
 
     # ── Step 4: diff ─────────────────────────────────────────
     after_snapshot = get_latest_per_symbol(conn)

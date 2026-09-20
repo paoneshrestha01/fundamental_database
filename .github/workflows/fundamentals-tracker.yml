@@ -11,19 +11,20 @@ permissions:
   contents: write   # needed so the workflow can commit the updated DB back to the repo
 
 concurrency:
-  group: fundamentals-tracker
+  group: fundamentals-data-writer
   cancel-in-progress: false   # never cancel a run mid-scrape/commit
 
 jobs:
   scrape-and-alert:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5

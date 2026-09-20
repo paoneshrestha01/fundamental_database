@@ -4,13 +4,14 @@ on:
   workflow_dispatch: {}
   workflow_run:
     workflows: ["Chukul Fundamentals Tracker"]
+    branches: [main]
     types: [completed]
 
 permissions:
   contents: write
 
 concurrency:
-  group: export-stock-screener
+  group: fundamentals-data-writer
   cancel-in-progress: false
 
 jobs:
@@ -24,6 +25,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -41,13 +43,22 @@ jobs:
 
       - name: Run stock screener export
         env:
-          DISCORD_FUNDAMENTALS_WEBHOOK_URL: ${{ secrets.DISCORD_FUNDAMENTALS_WEBHOOK_URL }}
+          DISCORD_PEAD_WEBHOOK_URL: ${{ secrets.DISCORD_PEAD_WEBHOOK_URL }}
         run: |
+          rm -f data/stock_screener.csv
           python scripts/export_stock_screener.py \
             --db data/chukul_fundamentals.db \
             --price-repo-dir /tmp/nepse-price-repo \
             --out data/stock_screener.csv \
-            --discord-webhook "$DISCORD_FUNDAMENTALS_WEBHOOK_URL"
+            --require-discord
+
+      - name: Upload screener artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pead-stock-screener
+          path: data/stock_screener.csv
+          if-no-files-found: warn
 
       - name: Commit output back to repo
         run: |
