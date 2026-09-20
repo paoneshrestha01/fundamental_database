@@ -13,7 +13,7 @@ from announcements import announcement_map, fiscal_year_start
 import scrape_and_alert as scraper
 from pead_metrics_lib import compute_sue_for_symbol, event_metrics, recency_metrics, add_scores
 from export_stock_screener import build_screener, send_discord_file
-from price_history import load_ohlcv, PriceDataUnavailable, find_symbol_file
+from price_history import load_ohlcv, PriceDataUnavailable, find_symbol_file, PriceHistory
 
 
 class PeadTests(unittest.TestCase):
@@ -155,6 +155,51 @@ class PeadTests(unittest.TestCase):
             {'results':[{'id':2}],'next':None}]) as get:
             self.assertEqual(scraper.fetch_announcements('ENL'),[{'id':1},{'id':2}])
             self.assertEqual(get.call_args_list[1].args[0],'report/?symbol=ENL&page=2')
+
+    def test_bad_closes_are_gaps_not_fatal(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'SMH_adjusted.csv'
+            p.write_text('time,close\n2026-08-01,100\n2026-08-02,0\n2026-08-03,-5\n2026-08-04,inf\n2026-08-05,bad\n2026-08-06,110\n')
+            prices=load_ohlcv(p)
+            self.assertEqual(len(prices),6)
+            self.assertEqual(prices.close.isna().sum(),4)
+            self.assertEqual(prices.attrs['invalid_close_rows'],4)
+            market=pd.DataFrame({'close':200.},index=prices.index)
+            self.assertEqual(event_metrics(prices,market,prices.index[4],prices.index[-1])['EAR Status'],'missing_stock_event_sessions')
+            self.assertEqual(recency_metrics(prices,prices.index[-1])['status'],'invalid_close_in_52_week_window')
+
+    def test_bad_dates_and_duplicate_conflicts_flagged(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'SMH_adjusted.csv'
+            p.write_text('time,close\nnot-a-date,100\n2026-08-01,100\n2026-08-01,110\n2026-08-02,120\n')
+            prices=load_ohlcv(p)
+            self.assertEqual(prices.attrs['invalid_date_rows'],1)
+            self.assertEqual(prices.attrs['duplicate_date_rows'],2)
+            self.assertTrue(pd.isna(prices.close.iloc[0]))
+            self.assertEqual(recency_metrics(prices,pd.Timestamp('2026-08-03'))['status'],'unlocatable_invalid_date_rows')
+
+    def test_bad_file_does_not_block_other_stocks(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            (folder/'SMH_adjusted.csv').write_text('wrong,columns\n1,2\n')
+            (folder/'ENL_adjusted.csv').write_text('time,close\n2026-08-13,100\n')
+            prices=PriceHistory(folder,folder)
+            self.assertIsNone(prices.get('SMH'))
+            self.assertIn('missing date/close columns',prices.errors['SMH'])
+            self.assertEqual(prices.get('ENL').close.iloc[0],100)
+
+    def test_export_retains_stock_with_bad_prices(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder=Path(d)
+            conn=scraper.init_db(folder/'db.sqlite')
+            conn.execute("INSERT INTO stocks(id,symbol,sector) VALUES(1,'SMH',1)")
+            conn.commit(); conn.close()
+            (folder/'SMH_adjusted.csv').write_text('time,close\n2026-09-20,0\n')
+            frame=build_screener(folder/'db.sqlite',PriceHistory(folder,folder),pd.Timestamp('2026-09-20'))
+            self.assertEqual(frame.iloc[0]['Symbol'],'SMH')
+            self.assertEqual(frame.iloc[0]['Invalid Close Rows'],1)
+            self.assertTrue(pd.isna(frame.iloc[0]['Latest Price Date']))
+            self.assertTrue(pd.isna(frame.iloc[0]['Composite Score']))
 
 
 if __name__=='__main__':

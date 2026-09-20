@@ -11,7 +11,7 @@ Copy this package's files into the existing `fundamental_database` repository an
 
 The tracker's cron remains commented out. Uncomment it when ready to resume scheduled runs. Both workflows share a concurrency group to serialize database/CSV writers. The repository must allow Actions to write repository contents; branch protection may require a different delivery approach if direct bot pushes to main are prohibited.
 
-The export fails clearly if the database was not migrated, the required Discord secret is absent, a downloaded CSV is an LFS pointer/corrupt, or the Discord upload fails. A generated CSV remains an Actions artifact if delivery fails. Missing symbol price files or a missing NEPSE file result in blank metrics with status columns. A total fundamentals scrape failure prevents the downstream automatic export. Partial scrape errors remain visible per symbol in the CSV.
+The export fails clearly if the database was not migrated, the required Discord secret is absent, LFS pointer files remain after download recovery, or the Discord upload fails. A generated CSV remains an Actions artifact if delivery fails. Missing symbol price files or a missing NEPSE file result in blank metrics with status columns. A total fundamentals scrape failure prevents the downstream automatic export. Partial scrape errors remain visible per symbol in the CSV.
 
 ## What the CSV includes
 
@@ -60,6 +60,12 @@ The supplied database also has DDBL FY 2074 Q2 aliases `074/75` and `074/075` wi
 
 Adjusted prices come from [the configured NEPSE history repository](https://github.com/menaceXnadin/nepse-historical-market-data-csv), using real Git LFS content. Date-only notices cannot establish before/after-market publication time. Current fundamental snapshots may contain restatements; this is a live screener, **not a point-in-time backtest**. `--as-of` controls date/price cutoffs but does not reconstruct historical report availability. These research-inspired scores have not established a profitable one-week NEPSE strategy after liquidity, costs and execution constraints.
 
+### LFS download verification
+
+The downloader uses a normal full clone, removes any inherited `GIT_ATTR_SOURCE` override, and disables old sparse-checkout settings. It then runs `git lfs pull` for `data/stock/adjusted/*.csv` and `data/index/adjusted/*.csv`, clearing inherited exclude filters. LFS smudging is deferred until this explicit pull. The earlier `GIT_ATTR_SOURCE=HEAD` setting was a bug during clone, where HEAD does not yet exist; it has been removed from all subprocesses. If pointer files remain, it retries with local `.git/info/attributes` rules only for those verified pointers; this also handles upstream pointer blobs missing their LFS attributes. It checks every selected CSV for pointers before reporting success. Download errors remain visible and stop the run; no missing LFS prices are replaced by zero.
+
+This addresses the reported `ACLBSL_adjusted.csv: Git LFS content not downloaded` failure even when the earlier plain `git lfs pull` returned exit status zero. The repository URL and directory layout are unchanged. See [Git LFS's sparse-checkout and attribute guidance](https://github.com/git-lfs/git-lfs/blob/main/docs/man/git-lfs-pull.adoc). Regression tests cover zero-exit/no-download behavior, local-attribute recovery and failure propagation. An offline integration test with real Git/LFS successfully hydrated both stock and index pointers from a local remote without upstream attributes; the external repository's current LFS availability was not verified locally.
+
 ## Local execution and verification
 
 Use Python 3.11+:
@@ -74,3 +80,9 @@ python scripts/export_stock_screener.py --db data/chukul_fundamentals.db --price
 Set `DISCORD_PEAD_WEBHOOK_URL` to send the export locally; omit it for a local-only CSV. `--require-discord` makes missing credentials an error. The existing report alerts likewise require `DISCORD_WEBHOOK_URL`; the previous hardcoded fallback has been removed. Use `--skip-price-clone` with an already-downloaded price repository. `--recent-days 7` and `--as-of YYYY-MM-DD` are optional.
 
 Local validation covers schema migration/idempotence, announcement matching and preservation on API failure, active stocks with no reports, SUE arithmetic/no future contamination, missing history/zero variance, EAR alignment and incomplete windows, event-time RR and tied highs, incomplete composite rankings, LFS detection, newest dated CSV selection and Discord failure propagation. A separate replay of the attached HAR against a copy of the supplied database verified 304 active rows, the exact 17 original column headings and ENL's date/age. No live all-market scrape, GitHub Actions run or Discord message was performed during local verification.
+
+## Invalid OHLCV rows
+
+Invalid or nonpositive/nonfinite closes become missing values on their original dates, never zero or forward-filled prices. Bad dates are counted and removed; because their place in history is unknown, event EAR and RR remain unavailable for that symbol. Conflicting duplicate closes become missing. EAR requires valid closes throughout its event window; RR is unavailable if any close in its 52-week window is missing. CSV columns expose invalid-date, invalid-close and duplicate-date counts plus per-symbol and market file errors. Unreadable symbol files do not stop other stocks from exporting. The latest price date refers to a valid closing price.
+
+This differs from the supplied notebook, whose loader reads OHLC values without an all-file close validation. Verified against 474 older local adjusted-price files (including SMH with three invalid closes) and 21 regression tests. The latest upstream SMH contents were not directly inspected.

@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 import pandas as pd
+import numpy as np
 
 PRICE_REPO_URL = "https://github.com/menaceXnadin/nepse-historical-market-data-csv.git"
 LFS_POINTER_SIGNATURE = "git-lfs.github.com/spec"
@@ -146,7 +147,10 @@ def load_ohlcv(csv_path: Path) -> pd.DataFrame:
     with open(csv_path, encoding='utf-8', errors='replace') as stream:
         if LFS_POINTER_SIGNATURE in stream.read(500):
             raise PriceDataUnavailable(f'{csv_path.name}: Git LFS content not downloaded')
-    df = pd.read_csv(csv_path)
+    try:
+        df = pd.read_csv(csv_path)
+    except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeError) as exc:
+        raise PriceDataUnavailable(f'{csv_path.name}: unreadable CSV ({type(exc).__name__})') from exc
     if not ({'time', 'Date', 'date'} & set(df.columns)) or not ({'close', 'Close'} & set(df.columns)):
         raise PriceDataUnavailable(f'{csv_path.name}: missing date/close columns')
     date_col = next(c for c in ('time', 'Date', 'date') if c in df.columns)
@@ -154,23 +158,37 @@ def load_ohlcv(csv_path: Path) -> pd.DataFrame:
                         "High": "high", "Low": "low", "Volume": "volume"}, inplace=True)
     raw_dates = df['date']
     numeric_dates = pd.to_numeric(raw_dates, errors='coerce')
-    if numeric_dates.notna().all() and len(numeric_dates):
+    if numeric_dates[raw_dates.notna()].notna().all() and raw_dates.notna().any():
         magnitude = numeric_dates.abs().median()
         if magnitude < 100_000_000:
-            df['date'] = pd.to_datetime(raw_dates.astype(str), format='%Y%m%d', errors='raise')
+            df['date'] = pd.to_datetime(numeric_dates.astype('Int64').astype(str), format='%Y%m%d', errors='coerce')
         else:
-            df['date'] = pd.to_datetime(numeric_dates, unit='ms' if magnitude > 100_000_000_000 else 's', utc=True).dt.tz_convert('Asia/Kathmandu').dt.tz_localize(None)
+            df['date'] = pd.to_datetime(numeric_dates, unit='ms' if magnitude > 100_000_000_000 else 's', utc=True, errors='coerce').dt.tz_convert('Asia/Kathmandu').dt.tz_localize(None)
     else:
-        df['date'] = pd.to_datetime(raw_dates, errors='raise')
+        df['date'] = pd.to_datetime(raw_dates, format='mixed', errors='coerce')
         if df['date'].dt.tz is not None:
             df['date'] = df['date'].dt.tz_convert('Asia/Kathmandu').dt.tz_localize(None)
     df['date'] = df['date'].dt.normalize()
     df['close'] = pd.to_numeric(df['close'], errors='coerce')
-    if df['date'].isna().any() or df['close'].isna().any() or (df['close'] <= 0).any():
-        raise PriceDataUnavailable(f'{csv_path.name}: invalid date or close')
+    bad_dates = int(df['date'].isna().sum())
+    bad_close = ~np.isfinite(df['close']) | (df['close'] <= 0)
+    bad_closes = int(bad_close.sum())
+    # Keep dated invalid closes as NaN: do not hide gaps or fill them forward.
+    df.loc[bad_close, 'close'] = np.nan
+    df = df.dropna(subset=['date']).copy()
+    duplicates = int(df.duplicated('date', keep=False).sum())
+    for _, group in df.loc[df.duplicated('date', keep=False)].groupby('date'):
+        if group['close'].nunique(dropna=False) > 1:
+            df.loc[group.index, 'close'] = np.nan
     df = df.sort_values("date").drop_duplicates(subset="date").set_index("date")
     keep = [c for c in ["open", "high", "low", "close", "volume"] if c in df.columns]
-    return df[keep]
+    df = df[keep]
+    df.attrs.update(invalid_date_rows=bad_dates, invalid_close_rows=bad_closes,
+                    duplicate_date_rows=duplicates)
+    if bad_dates or bad_closes or duplicates:
+        print(f'[price_history] {csv_path.name}: {bad_dates} invalid dates, '
+              f'{bad_closes} invalid closes, {duplicates} duplicate-date rows; retained as data-quality flags.')
+    return df
 
 
 class PriceHistory:
@@ -181,15 +199,23 @@ class PriceHistory:
         self.index_dir = Path(index_dir)
         self._cache = {}
         self._market = None
+        self.errors = {}
 
     def get(self, symbol: str) -> pd.DataFrame:
         if symbol in self._cache:
             return self._cache[symbol]
         fpath = find_symbol_file(self.stock_dir, symbol)
         if fpath is None:
+            self.errors[symbol] = 'missing_price_file'
             self._cache[symbol] = None
             return None
-        df = load_ohlcv(fpath)
+        try:
+            df = load_ohlcv(fpath)
+        except PriceDataUnavailable as exc:
+            self.errors[symbol] = str(exc)
+            print(f'[price_history] {exc}; price metrics unavailable for {symbol}.')
+            self._cache[symbol] = None
+            return None
         self._cache[symbol] = df
         return df
 

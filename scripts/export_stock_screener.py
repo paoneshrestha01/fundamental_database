@@ -61,11 +61,12 @@ def load_data(db):
 def build_screener(db, price_hist, as_of, recent_days=7):
     universe, fund, logs = load_data(db)
     market = None
+    market_error = None
     if price_hist:
         try:
             market = price_hist.market()
-        except PriceDataUnavailable:
-            pass
+        except PriceDataUnavailable as exc:
+            market_error = str(exc)
     rows = []
     for stock in universe.itertuples(index=False):
         sub = fund[fund.symbol == stock.symbol].copy()
@@ -101,6 +102,8 @@ def build_screener(db, price_hist, as_of, recent_days=7):
         rr = recency_metrics(prices, ad if pd.notna(ad) and ad <= as_of else pd.NaT)
         rr_now = recency_metrics(prices, as_of)
         price_past = prices.loc[prices.index <= as_of] if prices is not None else None
+        if price_past is not None:
+            price_past = price_past.dropna(subset=['close'])
         latest_price_date = price_past.index.max() if price_past is not None and not price_past.empty else pd.NaT
         log = logs.loc[stock.symbol] if stock.symbol in logs.index else pd.Series(dtype=object)
         row.update({
@@ -123,6 +126,11 @@ def build_screener(db, price_hist, as_of, recent_days=7):
             'Recent Window Calendar Days': recent_days,
             'Earnings Basis': 'Chukul reported EPS/profit; quarterly vs YTD not verified',
             'Duplicate Fiscal Rows': new.get('_duplicate_periods', 0),
+            'Price Load Error': price_hist.errors.get(stock.symbol) if price_hist else 'prices_not_loaded',
+            'Invalid Price Date Rows': prices.attrs.get('invalid_date_rows', 0) if prices is not None else np.nan,
+            'Invalid Close Rows': prices.attrs.get('invalid_close_rows', 0) if prices is not None else np.nan,
+            'Duplicate Price Date Rows': prices.attrs.get('duplicate_date_rows', 0) if prices is not None else np.nan,
+            'Market Price Load Error': market_error,
         })
         row.update(event_metrics(prices, market, ad, as_of))
         rows.append(row)

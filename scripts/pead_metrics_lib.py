@@ -77,6 +77,9 @@ def event_metrics(stock, market, announcement, as_of):
     if stock is None:
         result['EAR Status'] = 'missing_stock_prices'
         return result
+    if stock.attrs.get('invalid_date_rows', 0) or market.attrs.get('invalid_date_rows', 0):
+        result['EAR Status'] = 'unlocatable_invalid_date_rows'
+        return result
     values = stock.reindex(dates)['close']
     if values.isna().any() or (values <= 0).any():
         result['EAR Status'] = 'missing_stock_event_sessions'
@@ -98,9 +101,15 @@ def recency_metrics(prices, as_of):
     if prices is None or prices.empty:
         result['status'] = 'missing_stock_prices'
         return result
+    if prices.attrs.get('invalid_date_rows', 0):
+        result['status'] = 'unlocatable_invalid_date_rows'
+        return result
     past = prices.loc[prices.index <= as_of]
     start = as_of - pd.Timedelta(days=364)
-    window = past.loc[past.index > start, 'close'].dropna()
+    window = past.loc[past.index > start, 'close']
+    if window.isna().any():
+        result['status'] = 'invalid_close_in_52_week_window'
+        return result
     result['observations'] = len(window)
     if window.empty or (as_of - window.index[-1]).days > 10:
         result['status'] = 'stale_or_missing_prices'
