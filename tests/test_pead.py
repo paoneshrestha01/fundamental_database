@@ -9,8 +9,9 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT/'scripts')]
-from announcements import announcement_map, fiscal_year_start
 import scrape_and_alert as scraper
+announcement_map = scraper.announcement_map
+fiscal_year_start = scraper.fiscal_year_start
 from pead_metrics_lib import compute_sue_for_symbol, event_metrics, recency_metrics, add_scores
 from export_stock_screener import build_screener, send_discord_file
 from price_history import load_ohlcv, PriceDataUnavailable, find_symbol_file, PriceHistory

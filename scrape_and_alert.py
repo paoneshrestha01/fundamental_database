@@ -1,4 +1,4 @@
-"""
+13"""
 Chukul Fundamentals Tracker + Discord Alert Bot
 ================================================
 Runs on a GitHub Actions schedule. Storage is the git repo itself:
@@ -20,13 +20,14 @@ import os
 import time
 import json
 import csv
+import html
+import re
 import sqlite3
 import warnings
 from pathlib import Path
 from datetime import datetime, timezone, date
 
 import requests
-from scripts.announcements import announcement_map, fiscal_year_start
 
 warnings.simplefilter("ignore")
 
@@ -189,6 +190,45 @@ def init_db(path: Path) -> sqlite3.Connection:
 # ════════════════════════════════════════════════════════════
 #  Helpers & Diffing
 # ════════════════════════════════════════════════════════════
+
+def fiscal_year_start(value: str) -> int:
+    """Normalize a fiscal-year label to its starting BS year."""
+    match = re.fullmatch(r"\s*(\d{2,4})\s*[/\-]\s*(\d{2,4})\s*", str(value))
+    if not match:
+        raise ValueError(f"Invalid fiscal year: {value}")
+    start, end = map(int, match.groups())
+    start = start + 2000 if start < 1000 else start
+    if (start + 1) % 100 != end % 100:
+        raise ValueError(f"Non-consecutive fiscal year: {value}")
+    return start
+
+
+def announcement_map(records: list, symbol: str) -> dict:
+    """Match explicit quarterly report notices to (fiscal year, quarter)."""
+    result = {}
+    for record in records:
+        if str(record.get("symbol", "")).upper() != symbol.upper():
+            continue
+        text = html.unescape(str(record.get("title", "")) + " " + str(record.get("message", "")))
+        text = re.sub(r"<[^>]+>", " ", text).lower()
+        if "quarter" not in text or "report" not in text:
+            continue
+        quarters = set()
+        for quarter, token in enumerate(("first|1st|1", "second|2nd|2", "third|3rd|3", "fourth|4th|4"), 1):
+            if re.search(rf"\b(?:{token})\s+quarter\b|\bq{quarter}\b", text):
+                quarters.add(quarter)
+        years = re.findall(r"(?:fiscal\s+year|f\.?\s*y\.?)\s*[:\-]?\s*(\d{2,4}\s*[/\-]\s*\d{2,4})", text)
+        try:
+            years = {fiscal_year_start(year) for year in years}
+            disclosed = date.fromisoformat(str(record.get("date", "")))
+        except ValueError:
+            continue
+        if len(quarters) != 1 or len(years) != 1:
+            continue
+        key = (years.pop(), quarters.pop())
+        result[key] = min(result.get(key, disclosed.isoformat()), disclosed.isoformat())
+    return result
+
 
 def fiscal_sort_key(fiscal_year: str, quarter: str) -> tuple:
     """('082/083', 'q3') -> (82, 3) so latest-quarter comparisons sort correctly."""
