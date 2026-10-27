@@ -1,4 +1,4 @@
-13"""
+"""
 Chukul Fundamentals Tracker + Discord Alert Bot
 ================================================
 Runs on a GitHub Actions schedule. Storage is the git repo itself:
