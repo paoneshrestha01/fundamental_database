@@ -73,9 +73,52 @@ def norm(name):
     return "".join(c for c in name if c.isalnum())
 
 
+def company_name(title):
+    legacy = re.match(
+        r"^(?:the\s+)?(?:first|second|third|fourth|[1-4](?:st|nd|rd|th))"
+        r"\s+quarterly\s+(?:financial\s+)?(?:report|statement)\s+of\s+"
+        r"(.+?)(?=\s+(?:for|from|of|as at)\s+(?:the\s+)?(?:fiscal|f\.?y\.?|20\d{2})|$)",
+        title, re.I,
+    )
+    if legacy:
+        return legacy[1].strip(" ,.")
+    return re.split(r"\s+(?:has|have|had|published|publishes|reported|announced)\b", title,
+                    maxsplit=1, flags=re.I)[0].strip(" ,.")
+
+
+def legal_name(name):
+    return norm(re.sub(r"\b(?:company|co\.?|limited|ltd\.?)\b", " ", name, flags=re.I))
+
+
+def resolve_symbol(company, names, legal_names, known_symbols):
+    explicit = re.search(r"\s*\(([A-Z][A-Z0-9]{1,11})\)$", company)
+    ticker = explicit[1] if explicit and explicit[1] in known_symbols else ""
+    name = company[:explicit.start()].strip() if ticker else company
+    matches = names.get(norm(name)) or legal_names.get(legal_name(name), set())
+    if ticker and ticker in matches:
+        return ticker
+    if len(matches) == 1 and not ticker:
+        return next(iter(matches))
+    return ""
+
+
+def read_archive(path):
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        records = {}
+        for row in csv.DictReader(source):
+            ident = str(int(row["announcement_id"]))
+            if ident in records:
+                raise ValueError(f"Duplicate announcement ID {ident}")
+            records[ident] = dict(announcementDetail=row["title"],
+                                  announcementDateAD=row["source_date"])
+    if not records:
+        raise ValueError("Empty quarterly archive CSV")
+    return records
+
+
 def period(text):
     quarters = {f"q{i}" for i, words in enumerate(QUARTERS, 1)
-                if re.search(rf"\b(?:(?:{words}|{i})\s*[- ]?quarter|q\s*{i})\b", text, re.I)}
+                if re.search(rf"\b(?:(?:{words}|{i})\s*[- ]?quarter(?:ly)?|q\s*{i})\b", text, re.I)}
     years = set()
     for match in re.finditer(r"(?<!\d)((?:20\d{2}|0?\d{2})\s*[/–-]\s*(?:20\d{2}|0?\d{2}))(?![\d/])", text):
         try:
@@ -92,9 +135,12 @@ def snapshot(conn):
 
 
 def reconcile(conn, records, before, directory):
-    names = defaultdict(set)
+    names, legal_names = defaultdict(set), defaultdict(set)
+    known_symbols = set()
     for sym, name in conn.execute("SELECT symbol,name FROM stocks WHERE name IS NOT NULL"):
         names[norm(name)].add(sym)
+        legal_names[legal_name(name)].add(sym)
+        known_symbols.add(sym)
     current = snapshot(conn)
     keys = defaultdict(list)
     for sym, year, quarter in current:
@@ -105,10 +151,8 @@ def reconcile(conn, records, before, directory):
     notices, candidates, audit = [], defaultdict(list), []
     for ident, record in records.items():
         title = " ".join(html.unescape(re.sub("<[^>]+>", " ", record["announcementDetail"])).split())
-        company = re.split(r"\s+(?:has|have|had|published|publishes|reported|announced)\b", title,
-                           maxsplit=1, flags=re.I)[0].strip(" ,.")
-        symbols = names.get(norm(company), set())
-        symbol = next(iter(symbols)) if len(symbols) == 1 else ""
+        company = company_name(title)
+        symbol = resolve_symbol(company, names, legal_names, known_symbols)
         year, quarter = period(title)
         raw = str(record["announcementDateAD"])
         try:
@@ -160,8 +204,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=Path("data/chukul_fundamentals.db"))
     parser.add_argument("--before-refresh", type=Path)
+    parser.add_argument("--archive-csv", type=Path, help="Replay a saved announcements CSV")
     args = parser.parse_args()
-    records = scrape()
+    records = read_archive(args.archive_csv) if args.archive_csv else scrape()
     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True) as conn:
         before = snapshot(conn)
         if args.before_refresh:
