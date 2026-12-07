@@ -1,0 +1,170 @@
+"""Reconcile the full MeroLagani quarterly disclosure archive with Chukul."""
+import argparse
+import csv
+import html
+import json
+import re
+import sqlite3
+import time
+import unicodedata
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from announcements import fiscal_year_start
+
+BASE = "https://merolagani.com"
+PAGE_SIZE = 50
+QUARTERS = ("first|1st", "second|2nd", "third|3rd", "fourth|4th")
+
+
+def fetch_page(page):
+    query = urlencode(dict(type="get_company_reports", symbol="", sectorID=0,
+                           fiscalYear="", reportType="QUARTERLY", pageNumber=page,
+                           pageSize=PAGE_SIZE))
+    req = Request(BASE + "/handlers/webrequesthandler.ashx?" + query,
+                  headers={"Accept": "application/json", "User-Agent": "QuarterlyReports/1.0"})
+    for attempt in range(5):
+        try:
+            with urlopen(req, timeout=60) as response:
+                return json.load(response)
+        except (HTTPError, URLError, TimeoutError, ValueError) as exc:
+            if isinstance(exc, HTTPError) and exc.code < 500 and exc.code != 429:
+                raise
+            if attempt == 4:
+                raise
+            time.sleep(2 ** attempt)
+
+
+def scrape():
+    seen = {}
+    page = 1
+    while True:
+        batch = fetch_page(page)
+        if not isinstance(batch, list):
+            raise ValueError(f"Unexpected response on page {page}")
+        if not batch:
+            if not seen:
+                raise ValueError("Empty quarterly archive")
+            return seen
+        previous = len(seen)
+        for record in batch:
+            ident = str(int(record["announcementID"]))
+            if ident in seen and record != seen[ident]:
+                raise ValueError(f"Conflicting source records for {ident}")
+            seen[ident] = record
+        if previous == len(seen):
+            raise ValueError(f"Repeated page {page}")
+        page += 1
+        time.sleep(0.35)
+
+
+def norm(name):
+    name = unicodedata.normalize("NFKC", name).casefold().replace("&", " and ")
+    name = re.sub(r"\bltd\b", "limited", name)
+    return "".join(c for c in name if c.isalnum())
+
+
+def period(text):
+    quarters = {f"q{i}" for i, words in enumerate(QUARTERS, 1)
+                if re.search(rf"\b(?:(?:{words}|{i})\s*[- ]?quarter|q\s*{i})\b", text, re.I)}
+    years = set()
+    for match in re.finditer(r"(?<!\d)((?:20\d{2}|0?\d{2})\s*[/–-]\s*(?:20\d{2}|0?\d{2}))(?![\d/])", text):
+        try:
+            years.add(fiscal_year_start(match[1].replace("–", "-")))
+        except ValueError:
+            years.add(None)
+    return (next(iter(years)) if len(years) == 1 else None,
+            next(iter(quarters)) if len(quarters) == 1 else None)
+
+
+def snapshot(conn):
+    return {(s, y, q): d for s, y, q, d in conn.execute(
+        "SELECT symbol,fiscal_year,quarter,announcementDate FROM fundamentals")}
+
+
+def reconcile(conn, records, before, directory):
+    names = defaultdict(set)
+    for sym, name in conn.execute("SELECT symbol,name FROM stocks WHERE name IS NOT NULL"):
+        names[norm(name)].add(sym)
+    current = snapshot(conn)
+    keys = defaultdict(list)
+    for sym, year, quarter in current:
+        try:
+            keys[sym, fiscal_year_start(year), quarter.lower()].append((sym, year, quarter))
+        except ValueError:
+            pass
+    notices, candidates, audit = [], defaultdict(list), []
+    for ident, record in records.items():
+        title = " ".join(html.unescape(re.sub("<[^>]+>", " ", record["announcementDetail"])).split())
+        company = re.split(r"\s+(?:has|have|had|published|publishes|reported|announced)\b", title,
+                           maxsplit=1, flags=re.I)[0].strip(" ,.")
+        symbols = names.get(norm(company), set())
+        symbol = next(iter(symbols)) if len(symbols) == 1 else ""
+        year, quarter = period(title)
+        raw = str(record["announcementDateAD"])
+        try:
+            day = datetime.fromisoformat(raw).date().isoformat()
+        except ValueError:
+            day = ""
+        issues = []
+        for ok, issue in [(symbol, "unresolved_symbol"), (year, "unresolved_fiscal_year"),
+                          (quarter, "unresolved_quarter"), (day, "invalid_publication_date")]:
+            if not ok:
+                issues.append(issue)
+        if re.search(r"\b(corrected|revised|amended|re-?published|correction)\b", title, re.I):
+            issues.append("revision")
+        matched = keys.get((symbol, year, quarter), [])
+        if symbol and year and quarter and len(matched) != 1:
+            issues.append("missing_database_row" if not matched else "ambiguous_database_period")
+        notice = dict(announcement_id=ident, company=company, symbol=symbol, fiscal_year=year,
+                      quarter=quarter, announcement_date=day, source_date=raw, title=title,
+                      url=f"{BASE}/AnnouncementDetail.aspx?id={ident}", issues="|".join(issues))
+        notices.append(notice)
+        if issues:
+            audit.append(dict(status="source_issue", **notice))
+        else:
+            candidates[matched[0]].append((day, ident))
+    for key, old in sorted(current.items()):
+        choices = sorted(candidates.get(key, []))
+        prior = before.get(key)
+        if choices:
+            day, ident = choices[0]
+            if old != day:
+                conn.execute("UPDATE fundamentals SET announcementDate=? WHERE symbol=? AND fiscal_year=? AND quarter=?",
+                             (day, *key))
+            status = ("replaced" if prior else "filled") if prior != day else "confirmed"
+        else:
+            day, ident = old, ""
+            status = "existing_unverified" if old else "unfilled"
+        audit.append(dict(status=status, symbol=key[0], fiscal_year=key[1], quarter=key[2],
+                          before_refresh=prior, before_reconciliation=old, final_date=day,
+                          announcement_id=ident, candidate_ids="|".join(i for _, i in choices)))
+    for filename, rows in [("merolagani_quarterly_announcements.csv", notices),
+                           ("merolagani_date_audit.csv", audit)]:
+        with (directory / filename).open("w", encoding="utf-8", newline="") as out:
+            writer = csv.DictWriter(out, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
+            writer.writeheader()
+            writer.writerows(rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=Path("data/chukul_fundamentals.db"))
+    parser.add_argument("--before-refresh", type=Path)
+    args = parser.parse_args()
+    records = scrape()
+    with sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True) as conn:
+        before = snapshot(conn)
+        if args.before_refresh:
+            with sqlite3.connect(args.before_refresh.resolve().as_uri() + "?mode=ro", uri=True) as baseline:
+                before = snapshot(baseline)
+        reconcile(conn, records, before, args.db.parent)
+    print(f"Reconciled {len(records)} distinct quarterly announcements.")
+
+
+if __name__ == "__main__":
+    main()
