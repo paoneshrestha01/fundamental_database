@@ -42,8 +42,12 @@ def fetch_page(page):
 def scrape():
     seen = {}
     page = 1
+    previous_batch_size = PAGE_SIZE
     while True:
         batch = fetch_page(page)
+        # MeroLagani returns JSON null after its final short page.
+        if batch is None and seen and previous_batch_size < PAGE_SIZE:
+            return seen
         if not isinstance(batch, list):
             raise ValueError(f"Unexpected response on page {page}")
         if not batch:
@@ -58,6 +62,7 @@ def scrape():
             seen[ident] = record
         if previous == len(seen):
             raise ValueError(f"Repeated page {page}")
+        previous_batch_size = len(batch)
         page += 1
         time.sleep(0.35)
 
