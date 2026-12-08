@@ -5,7 +5,13 @@ on:
   #   # Runs at 11:00 UTC = 16:45 NPT (Nepal is UTC+5:45) — after NEPSE market close.
   #   # Cron is UTC-only; edit the minute/hour here if you want a different local time.
   #   - cron: "0 11 * * *"
-  workflow_dispatch: {}   # lets you trigger a manual run from the Actions tab
+  workflow_dispatch:
+    inputs:
+      issuer_ai:
+        description: Run the optional issuer matching model on the hosted runner
+        type: boolean
+        default: true
+  #   # lets you trigger a manual run from the Actions tab
 
 permissions:
   contents: write   # needed so the workflow can commit the updated DB back to the repo
@@ -44,7 +50,15 @@ jobs:
           cp data/chukul_fundamentals.db "$RUNNER_TEMP/before.db"
           python scrape_and_alert.py
 
+      - name: Install optional issuer model runtime
+        if: inputs.issuer_ai
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install "transformers>=4.47,<5" accelerate
+
       - name: Reconcile MeroLagani quarterly publication dates
+        env:
+          ISSUER_AI: ${{ inputs.issuer_ai && '1' || '0' }}
         run: python scripts/merolagani_quarterlies.py --before-refresh "$RUNNER_TEMP/before.db"
 
       - name: Commit updated fundamentals, disclosures and audit together
