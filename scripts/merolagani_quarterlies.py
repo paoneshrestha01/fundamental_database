@@ -1,7 +1,7 @@
 """Reconcile the full MeroLagani quarterly disclosure archive with Chukul."""
 import os
 from functools import lru_cache
-from issuer_fallback import infer, similarity
+from issuer_fallback import infer_batches, similarity
 import argparse
 import csv
 import html
@@ -167,18 +167,26 @@ def reconcile(conn, records, before, directory):
             return symbol, "directory", ""
         if norm(company) in aliases:
             return aliases[norm(company)], "archive_alias", ""
-        if os.getenv("ISSUER_AI") != "1":
-            return "", "unresolved", ""
-        ranked = sorted(((similarity(legal_name(company), legal_name(n)), sym, n)
-                         for sym, n in listings), reverse=True)
-        options = tuple((sym, n) for _, sym, n in ranked[:5])
-        answer = infer(company, options)
-        score, leader, label = ranked[0]
-        if (answer == leader and score >= .96 and score - ranked[1][0] >= .06
-                and not re.search(r"promoter|debenture|preference|fund", label, re.I)
-                and not re.search(r"\([A-Z0-9]+\)", company)):
-            return answer, "ai_corroborated", answer
-        return "", "review", answer if answer in dict(options) else ""
+        return "", "unresolved", ""
+
+    def clean_title(record):
+        return " ".join(html.unescape(re.sub("<[^>]+>", " ", record["announcementDetail"])).split())
+
+    titles = {ident: clean_title(record) for ident, record in records.items()}
+    rankings = {}
+    if os.getenv("ISSUER_AI") == "1":
+        companies = dict.fromkeys(company_name(title) for title in titles.values())
+        normalized = [(sym, name, legal_name(name)) for sym, name in listings]
+        for company in companies:
+            if not company or identify(company)[0]:
+                continue
+            name_key = legal_name(company)
+            rankings[company] = sorted(
+                ((similarity(name_key, key), sym, name) for sym, name, key in normalized),
+                reverse=True,
+            )[:5]
+    suggestions = infer_batches({company: tuple((sym, name) for _, sym, name in ranked)
+                                 for company, ranked in rankings.items() if ranked}) if rankings else {}
 
     current = snapshot(conn)
     keys = defaultdict(list)
@@ -189,9 +197,20 @@ def reconcile(conn, records, before, directory):
             pass
     notices, candidates, audit = [], defaultdict(list), []
     for ident, record in records.items():
-        title = " ".join(html.unescape(re.sub("<[^>]+>", " ", record["announcementDetail"])).split())
+        title = titles[ident]
         company = company_name(title)
-        symbol, method, suggestion = identify(company)
+        symbol, method, _ = identify(company)
+        suggestion, provider = suggestions.get(company, ("", ""))
+        if suggestion and not symbol:
+            ranked = rankings[company]
+            score, leader, label = ranked[0]
+            if (len(ranked) >= 2 and suggestion == leader and score >= .96
+                    and score - ranked[1][0] >= .06
+                    and not re.search(r"promoter|debenture|preference|fund", label, re.I)
+                    and not re.search(r"\([A-Z0-9]+\)", company)):
+                symbol, method = suggestion, "ai_corroborated"
+            else:
+                method = "review"
         year, quarter = period(title)
         raw = str(record["announcementDateAD"])
         try:
@@ -208,7 +227,7 @@ def reconcile(conn, records, before, directory):
         matched = keys.get((symbol, year, quarter), [])
         if symbol and year and quarter and len(matched) != 1:
             issues.append("missing_database_row" if not matched else "ambiguous_database_period")
-        notice = dict(match_method=method, ai_suggestion=suggestion, announcement_id=ident, company=company, symbol=symbol, fiscal_year=year,
+        notice = dict(match_method=method, ai_suggestion=suggestion, ai_provider=provider, announcement_id=ident, company=company, symbol=symbol, fiscal_year=year,
                       quarter=quarter, announcement_date=day, source_date=raw, title=title,
                       url=f"{BASE}/AnnouncementDetail.aspx?id={ident}", issues="|".join(issues))
         notices.append(notice)
