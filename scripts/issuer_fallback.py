@@ -71,10 +71,12 @@ def infer_batches(candidates):
         while provider_index < len(providers):
             provider, request = providers[provider_index]
             try:
-                raw = request(prompt).strip()
-                if raw.startswith("```") and raw.endswith("```"):
-                    raw = raw.split("\n", 1)[1][:-3].strip()
-                answers = json.loads(raw)
+                answers = request(prompt)
+                if isinstance(answers, str):
+                    raw = answers.strip()
+                    if raw.startswith("```") and raw.endswith("```"):
+                        raw = raw.partition("\n")[2][:-3].strip()
+                    answers = json.loads(raw)
                 if not isinstance(answers, dict):
                     raise ValueError("Expected JSON object")
             except HTTPError as exc:
