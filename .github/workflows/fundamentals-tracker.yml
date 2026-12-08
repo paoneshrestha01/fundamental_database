@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       issuer_ai:
-        description: Run the optional issuer matching model on the hosted runner
+        description: Use Gemini Flash-Lite and Cloudflare for issuer matching
         type: boolean
         default: true
   #   # lets you trigger a manual run from the Actions tab
@@ -50,15 +50,12 @@ jobs:
           cp data/chukul_fundamentals.db "$RUNNER_TEMP/before.db"
           python scrape_and_alert.py
 
-      - name: Install optional issuer model runtime
-        if: inputs.issuer_ai
-        run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install "transformers>=4.47,<5" accelerate
-
       - name: Reconcile MeroLagani quarterly publication dates
         env:
           ISSUER_AI: ${{ inputs.issuer_ai && '1' || '0' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: python scripts/merolagani_quarterlies.py --before-refresh "$RUNNER_TEMP/before.db"
 
       - name: Commit updated fundamentals, disclosures and audit together
