@@ -1,4 +1,7 @@
 """Reconcile the full MeroLagani quarterly disclosure archive with Chukul."""
+import os
+from functools import lru_cache
+from issuer_fallback import infer, similarity
 import argparse
 import csv
 import html
@@ -90,6 +93,20 @@ def legal_name(name):
     return norm(re.sub(r"\b(?:company|co\.?|limited|ltd\.?)\b", " ", name, flags=re.I))
 
 
+# Explicit issuer spellings seen in the archive, checked against stocks.
+ARCHIVE_NAMES = {
+    "Jyoti Bikas Bank Limited": "JBBL", "Citizen Bank International Limited": "CZBIL",
+    "Nepal Hydro Developer Limited": "NHDL", "Dibyashwari Hydropower Limited": "DHPL",
+    "Nepal Doorsanchar Company Limited": "NTC", "Ankhu Khola Jalavidyut Company Limited": "AKJCL",
+    "Jeevan Bikas Laghubitta Bittiya Sanstha Limited": "JBLB",
+    "Hydroelectricity Investment and Development Company Limited": "HIDCL",
+    "Chilime Jalvidyut Company Limited": "CHCL", "Mahila Laghubitta Bittiya Sanstha Limited": "MLBSL",
+    "Dhaulagiri Laghubitta Bittiya Sanstha Limited": "DLBS",
+    "Nesdo Sambridha Laghubitta Bittiya Sanstha Limited": "NESDO",
+    "Himal Dolkha Hydropower Company Limited": "HDHPC",
+    "United Idi Mardi and R.B Hydropower Limited": "UMRH",
+    "Life Insurance Corporation (Nepal) Limited": "LICN",
+}
 def resolve_symbol(company, names, legal_names, known_symbols):
     explicit = re.search(r"\s*\(([A-Z][A-Z0-9]{1,11})\)$", company)
     ticker = explicit[1] if explicit and explicit[1] in known_symbols else ""
@@ -141,6 +158,28 @@ def reconcile(conn, records, before, directory):
         names[norm(name)].add(sym)
         legal_names[legal_name(name)].add(sym)
         known_symbols.add(sym)
+    listings = list(conn.execute("SELECT symbol,name FROM stocks WHERE name IS NOT NULL"))
+    aliases = {norm(k): v for k, v in ARCHIVE_NAMES.items() if v in known_symbols}
+    @lru_cache(maxsize=None)
+    def identify(company):
+        symbol = resolve_symbol(company, names, legal_names, known_symbols)
+        if symbol:
+            return symbol, "directory", ""
+        if norm(company) in aliases:
+            return aliases[norm(company)], "archive_alias", ""
+        if os.getenv("ISSUER_AI") != "1":
+            return "", "unresolved", ""
+        ranked = sorted(((similarity(legal_name(company), legal_name(n)), sym, n)
+                         for sym, n in listings), reverse=True)
+        options = tuple((sym, n) for _, sym, n in ranked[:5])
+        answer = infer(company, options)
+        score, leader, label = ranked[0]
+        if (answer == leader and score >= .96 and score - ranked[1][0] >= .06
+                and not re.search(r"promoter|debenture|preference|fund", label, re.I)
+                and not re.search(r"\([A-Z0-9]+\)", company)):
+            return answer, "ai_corroborated", answer
+        return "", "review", answer if answer in dict(options) else ""
+
     current = snapshot(conn)
     keys = defaultdict(list)
     for sym, year, quarter in current:
@@ -152,7 +191,7 @@ def reconcile(conn, records, before, directory):
     for ident, record in records.items():
         title = " ".join(html.unescape(re.sub("<[^>]+>", " ", record["announcementDetail"])).split())
         company = company_name(title)
-        symbol = resolve_symbol(company, names, legal_names, known_symbols)
+        symbol, method, suggestion = identify(company)
         year, quarter = period(title)
         raw = str(record["announcementDateAD"])
         try:
@@ -169,7 +208,7 @@ def reconcile(conn, records, before, directory):
         matched = keys.get((symbol, year, quarter), [])
         if symbol and year and quarter and len(matched) != 1:
             issues.append("missing_database_row" if not matched else "ambiguous_database_period")
-        notice = dict(announcement_id=ident, company=company, symbol=symbol, fiscal_year=year,
+        notice = dict(match_method=method, ai_suggestion=suggestion, announcement_id=ident, company=company, symbol=symbol, fiscal_year=year,
                       quarter=quarter, announcement_date=day, source_date=raw, title=title,
                       url=f"{BASE}/AnnouncementDetail.aspx?id={ident}", issues="|".join(issues))
         notices.append(notice)
