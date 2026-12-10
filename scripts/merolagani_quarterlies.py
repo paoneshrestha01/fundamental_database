@@ -151,6 +151,79 @@ def snapshot(conn):
         "SELECT symbol,fiscal_year,quarter,announcementDate FROM fundamentals")}
 
 
+# Transcribed from each notice's explicit Symbol and Announcement Date fields.
+# ID alone is not enough: the archive record must match issuer, period and day.
+VERIFIED_SOURCE_NOTICES = {
+    "68440": ("JSLBB", "Janautthan Samudayic Laghubitta Bittiya Sanstha Limited", 2083, "q1", "2026-11-17"),
+    "68400": ("DORDI", "Dordi Khola Jal Bidyut Company Limited", 2083, "q1", "2026-11-16"),
+    "68430": ("IGI", "IGI Prudential Insurance Company Limited", 2083, "q1", "2026-11-16"),
+    "68449": ("CHDC", "CEDB Holdings Limited", 2083, "q1", "2026-11-16"),
+}
+REVISION = re.compile(r"\b(corrected|revised|amended|re-?published|correction)\b", re.I)
+
+
+def clean_title(record):
+    return " ".join(html.unescape(re.sub("<[^>]+>", " ", record["announcementDetail"])).split())
+
+
+def publication_day(record):
+    try:
+        return datetime.fromisoformat(str(record["announcementDateAD"])).date().isoformat()
+    except ValueError:
+        return ""
+
+
+def verified_source_symbol(ident, title, day, known_symbols):
+    symbol, issuer, year, quarter, expected_day = VERIFIED_SOURCE_NOTICES[ident]
+    if (symbol in known_symbols and norm(company_name(title)) == norm(issuer)
+            and period(title) == (year, quarter) and day == expected_day
+            and not REVISION.search(title)):
+        return symbol
+    return ""
+
+
+def replay_verified_sources(conn, records, apply=False):
+    """Fill only verified blank dates; leave the main archive/audit CSVs untouched."""
+    known_symbols = {row[0] for row in conn.execute("SELECT symbol FROM stocks")}
+    rows = defaultdict(list)
+    verified_symbols = {notice[0] for notice in VERIFIED_SOURCE_NOTICES.values()}
+    for sym, year, quarter, day in conn.execute(
+            "SELECT symbol,fiscal_year,quarter,announcementDate FROM fundamentals"):
+        if sym not in verified_symbols:
+            continue
+        try:
+            rows[sym, fiscal_year_start(year), quarter.lower()].append((year, quarter, day))
+        except ValueError:
+            continue
+    results = []
+    for ident, (symbol, _, year, quarter, expected_day) in VERIFIED_SOURCE_NOTICES.items():
+        record = records.get(ident)
+        matched = rows.get((symbol, year, quarter), [])
+        if record is None:
+            status = "missing_notice"
+        elif not verified_source_symbol(ident, clean_title(record), publication_day(record), known_symbols):
+            status = "source_mismatch"
+        elif len(matched) != 1:
+            status = "missing_database_row" if not matched else "ambiguous_database_period"
+        else:
+            db_year, db_quarter, old = matched[0]
+            if old is not None and str(old).strip():
+                status = "already_confirmed" if old == expected_day else "existing_conflict"
+            elif not apply:
+                status = "would_fill"
+            else:
+                changed = conn.execute(
+                    "UPDATE fundamentals SET announcementDate=? WHERE symbol=? AND fiscal_year=? AND quarter=? "
+                    "AND announcementDate IS ?", (expected_day, symbol, db_year, db_quarter, old))
+                if changed.rowcount != 1:
+                    raise RuntimeError(f"Expected exactly one update for {symbol} {year} {quarter}")
+                status = "filled"
+        results.append(dict(announcement_id=ident, symbol=symbol, fiscal_year=year,
+                            quarter=quarter, source_date=expected_day, status=status,
+                            url=f"{BASE}/AnnouncementDetail.aspx?id={ident}"))
+    return results
+
+
 def reconcile(conn, records, before, directory):
     names, legal_names = defaultdict(set), defaultdict(set)
     known_symbols = set()
@@ -169,13 +242,11 @@ def reconcile(conn, records, before, directory):
             return aliases[norm(company)], "archive_alias", ""
         return "", "unresolved", ""
 
-    def clean_title(record):
-        return " ".join(html.unescape(re.sub("<[^>]+>", " ", record["announcementDetail"])).split())
-
     titles = {ident: clean_title(record) for ident, record in records.items()}
     rankings = {}
     if os.getenv("ISSUER_AI") == "1":
-        companies = dict.fromkeys(company_name(title) for title in titles.values())
+        companies = dict.fromkeys(company_name(title) for ident, title in titles.items()
+                                  if ident not in VERIFIED_SOURCE_NOTICES)
         normalized = [(sym, name, legal_name(name)) for sym, name in listings]
         for company in companies:
             if not company or identify(company)[0]:
@@ -199,8 +270,14 @@ def reconcile(conn, records, before, directory):
     for ident, record in records.items():
         title = titles[ident]
         company = company_name(title)
-        symbol, method, _ = identify(company)
-        suggestion, provider = suggestions.get(company, ("", ""))
+        day = publication_day(record)
+        if ident in VERIFIED_SOURCE_NOTICES:
+            symbol = verified_source_symbol(ident, title, day, known_symbols)
+            method = "source_symbol" if symbol else "source_mismatch"
+            suggestion, provider = "", ""
+        else:
+            symbol, method, _ = identify(company)
+            suggestion, provider = suggestions.get(company, ("", ""))
         if suggestion and not symbol:
             ranked = rankings[company]
             score, leader, label = ranked[0]
@@ -213,16 +290,12 @@ def reconcile(conn, records, before, directory):
                 method = "review"
         year, quarter = period(title)
         raw = str(record["announcementDateAD"])
-        try:
-            day = datetime.fromisoformat(raw).date().isoformat()
-        except ValueError:
-            day = ""
-        issues = []
+        issues = ["verified_notice_mismatch"] if method == "source_mismatch" else []
         for ok, issue in [(symbol, "unresolved_symbol"), (year, "unresolved_fiscal_year"),
                           (quarter, "unresolved_quarter"), (day, "invalid_publication_date")]:
             if not ok:
                 issues.append(issue)
-        if re.search(r"\b(corrected|revised|amended|re-?published|correction)\b", title, re.I):
+        if REVISION.search(title):
             issues.append("revision")
         matched = keys.get((symbol, year, quarter), [])
         if symbol and year and quarter and len(matched) != 1:
@@ -240,6 +313,12 @@ def reconcile(conn, records, before, directory):
         prior = before.get(key)
         if choices:
             day, ident = choices[0]
+            if ident in VERIFIED_SOURCE_NOTICES and old is not None and str(old).strip() and old != day:
+                audit.append(dict(status="existing_unverified", symbol=key[0], fiscal_year=key[1],
+                                  quarter=key[2], before_refresh=prior, before_reconciliation=old,
+                                  final_date=old, announcement_id=ident,
+                                  candidate_ids="|".join(i for _, i in choices), issues="verified_date_conflict"))
+                continue
             if old != day:
                 conn.execute("UPDATE fundamentals SET announcementDate=? WHERE symbol=? AND fiscal_year=? AND quarter=?",
                              (day, *key))
@@ -263,7 +342,22 @@ def main():
     parser.add_argument("--db", type=Path, default=Path("data/chukul_fundamentals.db"))
     parser.add_argument("--before-refresh", type=Path)
     parser.add_argument("--archive-csv", type=Path, help="Replay a saved announcements CSV")
+    parser.add_argument("--source-only", action="store_true", help="Preview only the verified notice backfill")
+    parser.add_argument("--apply", action="store_true", help="Apply the source-only backfill instead of previewing")
     args = parser.parse_args()
+    if args.source_only:
+        if not args.archive_csv or args.before_refresh:
+            parser.error("--source-only requires --archive-csv and cannot use --before-refresh")
+        records = read_archive(args.archive_csv)
+        mode = "rw" if args.apply else "ro"
+        with sqlite3.connect(args.db.resolve().as_uri() + "?mode=" + mode, uri=True) as conn:
+            if args.apply:
+                conn.execute("BEGIN IMMEDIATE")
+            results = replay_verified_sources(conn, records, args.apply)
+        print(json.dumps(results, indent=2))
+        return
+    if args.apply:
+        parser.error("--apply requires --source-only")
     records = read_archive(args.archive_csv) if args.archive_csv else scrape()
     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True) as conn:
         before = snapshot(conn)
