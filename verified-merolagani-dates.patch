@@ -1,0 +1,288 @@
+From 020a7ed1968bc43468dc2832edfea8b7420027de Mon Sep 17 00:00:00 2001
+From: dot <dot@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:49:59 +0545
+Subject: [PATCH] Use verified MeroLagani symbols for four missing quarterly
+ dates
+
+---
+ scripts/VERIFIED_NOTICE_REPLAY.md |  24 ++++++
+ scripts/merolagani_quarterlies.py | 118 +++++++++++++++++++++++++++---
+ tests/test_merolagani_source.py   |  63 ++++++++++++++++
+ 3 files changed, 193 insertions(+), 12 deletions(-)
+ create mode 100644 scripts/VERIFIED_NOTICE_REPLAY.md
+ create mode 100644 tests/test_merolagani_source.py
+
+diff --git a/scripts/VERIFIED_NOTICE_REPLAY.md b/scripts/VERIFIED_NOTICE_REPLAY.md
+new file mode 100644
+index 0000000..c47a7c0
+--- /dev/null
++++ b/scripts/VERIFIED_NOTICE_REPLAY.md
+@@ -0,0 +1,24 @@
++# Replay verified MeroLagani notices
++
++Four Q1 2083/84 notices have an explicit source ticker, period, and publication
++date: [JSLBB](https://merolagani.com/AnnouncementDetail.aspx?id=68440),
++[DORDI](https://merolagani.com/AnnouncementDetail.aspx?id=68400),
++[IGI](https://merolagani.com/AnnouncementDetail.aspx?id=68430), and
++[CHDC](https://merolagani.com/AnnouncementDetail.aspx?id=68449).
++
++The refresh uses this small allowlist before requesting AI guesses for these
++notices. This is not a full-archive crawl for explicit symbols and does not
++resolve the earlier batch of 52 unprocessed issuer names.
++
++Preview against the current database and a saved announcements CSV from the
++repository root:
++
++```sh
++python scripts/merolagani_quarterlies.py --archive-csv data/merolagani_quarterly_announcements.csv --source-only
++```
++
++Add `--apply` to fill the four verified blank dates in the selected database;
++use `--db PATH` to target a copy first. Missing rows, ambiguous periods, changed
++notices and conflicting nonblank dates are skipped. The targeted replay prints
++a JSON audit and does not rewrite the two reconciliation CSVs. A normal refresh
++rebuilds those CSVs and includes the source match method.
+diff --git a/scripts/merolagani_quarterlies.py b/scripts/merolagani_quarterlies.py
+index d72ec7f..4b437dd 100644
+--- a/scripts/merolagani_quarterlies.py
++++ b/scripts/merolagani_quarterlies.py
+@@ -151,6 +151,79 @@ def snapshot(conn):
+         "SELECT symbol,fiscal_year,quarter,announcementDate FROM fundamentals")}
+ 
+ 
++# Transcribed from each notice's explicit Symbol and Announcement Date fields.
++# ID alone is not enough: the archive record must match issuer, period and day.
++VERIFIED_SOURCE_NOTICES = {
++    "68440": ("JSLBB", "Janautthan Samudayic Laghubitta Bittiya Sanstha Limited", 2083, "q1", "2026-11-17"),
++    "68400": ("DORDI", "Dordi Khola Jal Bidyut Company Limited", 2083, "q1", "2026-11-16"),
++    "68430": ("IGI", "IGI Prudential Insurance Company Limited", 2083, "q1", "2026-11-16"),
++    "68449": ("CHDC", "CEDB Holdings Limited", 2083, "q1", "2026-11-16"),
++}
++REVISION = re.compile(r"\b(corrected|revised|amended|re-?published|correction)\b", re.I)
++
++
++def clean_title(record):
++    return " ".join(html.unescape(re.sub("<[^>]+>", " ", record["announcementDetail"])).split())
++
++
++def publication_day(record):
++    try:
++        return datetime.fromisoformat(str(record["announcementDateAD"])).date().isoformat()
++    except ValueError:
++        return ""
++
++
++def verified_source_symbol(ident, title, day, known_symbols):
++    symbol, issuer, year, quarter, expected_day = VERIFIED_SOURCE_NOTICES[ident]
++    if (symbol in known_symbols and norm(company_name(title)) == norm(issuer)
++            and period(title) == (year, quarter) and day == expected_day
++            and not REVISION.search(title)):
++        return symbol
++    return ""
++
++
++def replay_verified_sources(conn, records, apply=False):
++    """Fill only verified blank dates; leave the main archive/audit CSVs untouched."""
++    known_symbols = {row[0] for row in conn.execute("SELECT symbol FROM stocks")}
++    rows = defaultdict(list)
++    verified_symbols = {notice[0] for notice in VERIFIED_SOURCE_NOTICES.values()}
++    for sym, year, quarter, day in conn.execute(
++            "SELECT symbol,fiscal_year,quarter,announcementDate FROM fundamentals"):
++        if sym not in verified_symbols:
++            continue
++        try:
++            rows[sym, fiscal_year_start(year), quarter.lower()].append((year, quarter, day))
++        except ValueError:
++            continue
++    results = []
++    for ident, (symbol, _, year, quarter, expected_day) in VERIFIED_SOURCE_NOTICES.items():
++        record = records.get(ident)
++        matched = rows.get((symbol, year, quarter), [])
++        if record is None:
++            status = "missing_notice"
++        elif not verified_source_symbol(ident, clean_title(record), publication_day(record), known_symbols):
++            status = "source_mismatch"
++        elif len(matched) != 1:
++            status = "missing_database_row" if not matched else "ambiguous_database_period"
++        else:
++            db_year, db_quarter, old = matched[0]
++            if old is not None and str(old).strip():
++                status = "already_confirmed" if old == expected_day else "existing_conflict"
++            elif not apply:
++                status = "would_fill"
++            else:
++                changed = conn.execute(
++                    "UPDATE fundamentals SET announcementDate=? WHERE symbol=? AND fiscal_year=? AND quarter=? "
++                    "AND announcementDate IS ?", (expected_day, symbol, db_year, db_quarter, old))
++                if changed.rowcount != 1:
++                    raise RuntimeError(f"Expected exactly one update for {symbol} {year} {quarter}")
++                status = "filled"
++        results.append(dict(announcement_id=ident, symbol=symbol, fiscal_year=year,
++                            quarter=quarter, source_date=expected_day, status=status,
++                            url=f"{BASE}/AnnouncementDetail.aspx?id={ident}"))
++    return results
++
++
+ def reconcile(conn, records, before, directory):
+     names, legal_names = defaultdict(set), defaultdict(set)
+     known_symbols = set()
+@@ -169,13 +242,11 @@ def reconcile(conn, records, before, directory):
+             return aliases[norm(company)], "archive_alias", ""
+         return "", "unresolved", ""
+ 
+-    def clean_title(record):
+-        return " ".join(html.unescape(re.sub("<[^>]+>", " ", record["announcementDetail"])).split())
+-
+     titles = {ident: clean_title(record) for ident, record in records.items()}
+     rankings = {}
+     if os.getenv("ISSUER_AI") == "1":
+-        companies = dict.fromkeys(company_name(title) for title in titles.values())
++        companies = dict.fromkeys(company_name(title) for ident, title in titles.items()
++                                  if ident not in VERIFIED_SOURCE_NOTICES)
+         normalized = [(sym, name, legal_name(name)) for sym, name in listings]
+         for company in companies:
+             if not company or identify(company)[0]:
+@@ -199,8 +270,14 @@ def reconcile(conn, records, before, directory):
+     for ident, record in records.items():
+         title = titles[ident]
+         company = company_name(title)
+-        symbol, method, _ = identify(company)
+-        suggestion, provider = suggestions.get(company, ("", ""))
++        day = publication_day(record)
++        if ident in VERIFIED_SOURCE_NOTICES:
++            symbol = verified_source_symbol(ident, title, day, known_symbols)
++            method = "source_symbol" if symbol else "source_mismatch"
++            suggestion, provider = "", ""
++        else:
++            symbol, method, _ = identify(company)
++            suggestion, provider = suggestions.get(company, ("", ""))
+         if suggestion and not symbol:
+             ranked = rankings[company]
+             score, leader, label = ranked[0]
+@@ -213,16 +290,12 @@ def reconcile(conn, records, before, directory):
+                 method = "review"
+         year, quarter = period(title)
+         raw = str(record["announcementDateAD"])
+-        try:
+-            day = datetime.fromisoformat(raw).date().isoformat()
+-        except ValueError:
+-            day = ""
+-        issues = []
++        issues = ["verified_notice_mismatch"] if method == "source_mismatch" else []
+         for ok, issue in [(symbol, "unresolved_symbol"), (year, "unresolved_fiscal_year"),
+                           (quarter, "unresolved_quarter"), (day, "invalid_publication_date")]:
+             if not ok:
+                 issues.append(issue)
+-        if re.search(r"\b(corrected|revised|amended|re-?published|correction)\b", title, re.I):
++        if REVISION.search(title):
+             issues.append("revision")
+         matched = keys.get((symbol, year, quarter), [])
+         if symbol and year and quarter and len(matched) != 1:
+@@ -240,6 +313,12 @@ def reconcile(conn, records, before, directory):
+         prior = before.get(key)
+         if choices:
+             day, ident = choices[0]
++            if ident in VERIFIED_SOURCE_NOTICES and old is not None and str(old).strip() and old != day:
++                audit.append(dict(status="existing_unverified", symbol=key[0], fiscal_year=key[1],
++                                  quarter=key[2], before_refresh=prior, before_reconciliation=old,
++                                  final_date=old, announcement_id=ident,
++                                  candidate_ids="|".join(i for _, i in choices), issues="verified_date_conflict"))
++                continue
+             if old != day:
+                 conn.execute("UPDATE fundamentals SET announcementDate=? WHERE symbol=? AND fiscal_year=? AND quarter=?",
+                              (day, *key))
+@@ -263,7 +342,22 @@ def main():
+     parser.add_argument("--db", type=Path, default=Path("data/chukul_fundamentals.db"))
+     parser.add_argument("--before-refresh", type=Path)
+     parser.add_argument("--archive-csv", type=Path, help="Replay a saved announcements CSV")
++    parser.add_argument("--source-only", action="store_true", help="Preview only the verified notice backfill")
++    parser.add_argument("--apply", action="store_true", help="Apply the source-only backfill instead of previewing")
+     args = parser.parse_args()
++    if args.source_only:
++        if not args.archive_csv or args.before_refresh:
++            parser.error("--source-only requires --archive-csv and cannot use --before-refresh")
++        records = read_archive(args.archive_csv)
++        mode = "rw" if args.apply else "ro"
++        with sqlite3.connect(args.db.resolve().as_uri() + "?mode=" + mode, uri=True) as conn:
++            if args.apply:
++                conn.execute("BEGIN IMMEDIATE")
++            results = replay_verified_sources(conn, records, args.apply)
++        print(json.dumps(results, indent=2))
++        return
++    if args.apply:
++        parser.error("--apply requires --source-only")
+     records = read_archive(args.archive_csv) if args.archive_csv else scrape()
+     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True) as conn:
+         before = snapshot(conn)
+diff --git a/tests/test_merolagani_source.py b/tests/test_merolagani_source.py
+new file mode 100644
+index 0000000..0c9711e
+--- /dev/null
++++ b/tests/test_merolagani_source.py
+@@ -0,0 +1,63 @@
++import sqlite3
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
++import merolagani_quarterlies as reports
++
++
++class VerifiedSourceTest(unittest.TestCase):
++    def setUp(self):
++        self.conn = sqlite3.connect(":memory:")
++        self.addCleanup(self.conn.close)
++        self.conn.executescript(
++            "CREATE TABLE stocks(symbol, name);"
++            "CREATE TABLE fundamentals(symbol, fiscal_year, quarter, announcementDate);"
++        )
++        self.conn.executemany("INSERT INTO stocks VALUES (?,?)",
++                              [(s, n) for s, n, *_ in reports.VERIFIED_SOURCE_NOTICES.values()])
++        self.conn.executemany("INSERT INTO fundamentals VALUES (?,'083/084','q1',NULL)",
++                              [(s,) for s, *_ in reports.VERIFIED_SOURCE_NOTICES.values()])
++        self.records = {
++            key: {"announcementDetail": f"{n} has published its financial statement for the 1st quarter of the fiscal year 2083/84",
++                  "announcementDateAD": date + "T00:00:00"}
++            for key, (_, n, _, _, date) in reports.VERIFIED_SOURCE_NOTICES.items()
++        }
++
++    def status(self, apply):
++        return {r["symbol"]: r["status"]
++                for r in reports.replay_verified_sources(self.conn, self.records, apply)}
++
++    def test_read_only_preview_apply_and_replay(self):
++        self.assertEqual(set(self.status(False).values()), {"would_fill"})
++        self.assertEqual(sum(v is not None for v in reports.snapshot(self.conn).values()), 0)
++        self.assertEqual(set(self.status(True).values()), {"filled"})
++        self.assertEqual(set(self.status(True).values()), {"already_confirmed"})
++
++    def test_conflict_duplicate_missing_and_changed_source_are_skipped(self):
++        self.conn.execute("UPDATE fundamentals SET announcementDate='2026-11-15' WHERE symbol='JSLBB'")
++        self.conn.execute("INSERT INTO fundamentals VALUES ('DORDI','2083/84','q1',NULL)")
++        self.conn.execute("DELETE FROM fundamentals WHERE symbol='IGI'")
++        self.records["68449"]["announcementDetail"] += " (revised)"
++        self.assertEqual(self.status(True), {"JSLBB": "existing_conflict",
++                         "DORDI": "ambiguous_database_period", "IGI": "missing_database_row",
++                         "CHDC": "source_mismatch"})
++        self.assertEqual(reports.snapshot(self.conn)["JSLBB", "083/084", "q1"], "2026-11-15")
++
++    def test_full_reconciliation_uses_source_before_ai(self):
++        self.conn.execute("UPDATE fundamentals SET announcementDate='2026-11-15' WHERE symbol='JSLBB'")
++        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"ISSUER_AI": "1"}), \
++                patch.object(reports, "infer_batches") as infer:
++            reports.reconcile(self.conn, self.records, reports.snapshot(self.conn), Path(folder))
++            infer.assert_not_called()
++            self.assertIn("source_symbol", (Path(folder) / "merolagani_quarterly_announcements.csv").read_text())
++            self.assertIn("verified_date_conflict", (Path(folder) / "merolagani_date_audit.csv").read_text())
++        self.assertEqual(reports.snapshot(self.conn)["JSLBB", "083/084", "q1"], "2026-11-15")
++        self.assertEqual(reports.snapshot(self.conn)["CHDC", "083/084", "q1"], "2026-11-16")
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.56.1
+
